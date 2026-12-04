@@ -67,3 +67,41 @@ class BookingStateAndDispatchTests(TransactionTestCase):
         booking.refresh_from_db()
         self.assertIsNone(booking.assigned_professional)
         self.assertEqual(booking.status, 'SEARCHING')
+
+    def test_overlapping_professional_time_slot_rejected(self):
+        import datetime
+        from django.core.exceptions import ValidationError
+        from apps.scheduling.models import ProfessionalTimeSlot
+
+        today = datetime.date.today()
+        ProfessionalTimeSlot.lock_slot(
+            professional=self.unverified_pro,
+            date=today,
+            start_time=datetime.time(10, 0),
+            end_time=datetime.time(12, 0),
+        )
+        with self.assertRaises(ValidationError):
+            ProfessionalTimeSlot.lock_slot(
+                professional=self.unverified_pro,
+                date=today,
+                start_time=datetime.time(11, 0),
+                end_time=datetime.time(13, 0),
+            )
+
+    def test_admin_settings_and_feature_flags_rbac(self):
+        self.client.force_authenticate(user=self.customer)
+        res = self.client.get('/api/v1/admin-core/settings/')
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
+
+        admin_role, _ = Role.objects.get_or_create(name='ADMIN')
+        admin_user = User.objects.create_user(
+            email="admin@yetzo.com", phone="+919777777777", password="Password123!", role=admin_role, is_staff=True
+        )
+        self.client.force_authenticate(user=admin_user)
+        res = self.client.get('/api/v1/admin-core/settings/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['data']['convenience_fee'], '49')
+
+        flags_res = self.client.get('/api/v1/admin-core/feature-flags/')
+        self.assertEqual(flags_res.status_code, status.HTTP_200_OK)
+        self.assertGreaterEqual(len(flags_res.data['data']), 6)

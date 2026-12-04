@@ -57,8 +57,15 @@ class ProfessionalLocationUpdateView(APIView):
 
             profile.current_latitude = lat_val
             profile.current_longitude = lng_val
+            update_fields = ['current_latitude', 'current_longitude', 'last_location_at', 'updated_at']
+            try:
+                from django.contrib.gis.geos import Point
+                profile.current_location = Point(lng_val, lat_val, srid=4326)
+                update_fields.append('current_location')
+            except Exception:
+                pass
             profile.last_location_at = timezone.now()
-            profile.save(update_fields=['current_latitude', 'current_longitude', 'last_location_at', 'updated_at'])
+            profile.save(update_fields=update_fields)
             
             # Live GPS streaming to active customer tracking room
             active_booking = Booking.objects.filter(

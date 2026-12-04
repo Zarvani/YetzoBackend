@@ -1,9 +1,11 @@
+from datetime import datetime
 from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
-from .models import BookingSlot
-from .serializers import BookingSlotSerializer
+from django.utils import timezone
+from .models import BookingSlot, RecurringBooking
+from .serializers import BookingSlotSerializer, RecurringBookingSerializer
 from apps.services.models import Service
 
 class AvailableSlotsView(APIView):
@@ -72,3 +74,29 @@ class ReserveSlotView(APIView):
                     pass
                 return Response({"success": True, "message": "Slot reserved"})
             return Response({"error": "Slot just got fully booked by another user"}, status=status.HTTP_409_CONFLICT)
+
+
+class RecurringBookingListCreateView(generics.ListCreateAPIView):
+    permission_classes = [IsAuthenticated]
+    serializer_class = RecurringBookingSerializer
+
+    def get_queryset(self):
+        return RecurringBooking.objects.filter(user=self.request.user).select_related('service').order_by('-start_date')
+
+    def perform_create(self, serializer):
+        start_date = serializer.validated_data['start_date']
+        time_val = serializer.validated_data['time']
+        next_at = timezone.make_aware(datetime.combine(start_date, time_val), timezone.get_current_timezone())
+        serializer.save(user=self.request.user, status='ACTIVE', next_booking_at=next_at)
+
+
+class RecurringBookingDetailView(generics.RetrieveUpdateDestroyAPIView):
+    permission_classes = [IsAuthenticated]
+    serializer_class = RecurringBookingSerializer
+
+    def get_queryset(self):
+        return RecurringBooking.objects.filter(user=self.request.user)
+
+    def perform_destroy(self, instance):
+        instance.status = 'CANCELLED'
+        instance.save(update_fields=['status'])

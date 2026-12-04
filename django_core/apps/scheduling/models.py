@@ -24,6 +24,12 @@ class ProfessionalTimeSlot(models.Model):
     class Meta:
         db_table = 'professional_time_slots'
         unique_together = ('professional', 'date', 'start_time')
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(end_time__gt=models.F('start_time')),
+                name='slot_end_after_start',
+            ),
+        ]
 
     def clean(self):
         from django.core.exceptions import ValidationError

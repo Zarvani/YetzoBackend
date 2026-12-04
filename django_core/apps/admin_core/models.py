@@ -72,3 +72,40 @@ class UserMembership(models.Model):
     
     class Meta:
         db_table = 'user_memberships'
+
+
+class SystemSetting(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    key = models.CharField(max_length=100, unique=True)
+    value = models.CharField(max_length=255)
+    description = models.TextField(blank=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='updated_settings'
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'system_settings'
+
+    def __str__(self):
+        return f"{self.key}={self.value}"
+
+
+class FeatureFlag(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    key = models.CharField(max_length=100, unique=True)
+    name = models.CharField(max_length=200)
+    desc = models.TextField(blank=True)
+    benchmark = models.CharField(max_length=100, default='Core Telemetry')
+    enabled = models.BooleanField(default=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='updated_feature_flags'
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'feature_flags'
+        ordering = ['key']
+
+    def __str__(self):
+        return f"{self.key} ({'ON' if self.enabled else 'OFF'})"

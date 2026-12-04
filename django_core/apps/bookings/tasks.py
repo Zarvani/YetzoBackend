@@ -106,27 +106,52 @@ def dispatch_booking_to_professionals(booking_id):
 
         # Require matching service skill; never fall back to unverified professionals
         skilled_qs = base_qs.filter(skills__service=booking.service).distinct()
-        candidate_list = list(skilled_qs if skilled_qs.exists() else base_qs)
+        target_qs = skilled_qs if skilled_qs.exists() else base_qs
+
+        cust_point = getattr(booking.address, 'location', None)
+        cust_lat = cust_point.y if cust_point else None
+        cust_lng = cust_point.x if cust_point else None
+
+        candidate_list = []
+        if cust_lat is not None and cust_lng is not None:
+            # Narrow candidate set at the DB level using a ~25km lat/lng bounding box when possible
+            lat_delta = 0.25
+            lng_delta = 0.25
+            bbox_qs = target_qs.filter(
+                current_latitude__range=(cust_lat - lat_delta, cust_lat + lat_delta),
+                current_longitude__range=(cust_lng - lng_delta, cust_lng + lng_delta),
+            )
+            scoped_qs = bbox_qs if bbox_qs.exists() else target_qs
+
+            # Prefer PostGIS spatial ordering when PostgreSQL/PostGIS & PointField are populated
+            try:
+                from django.db import connection
+                if connection.vendor == 'postgresql':
+                    from django.contrib.gis.db.models.functions import Distance
+                    spatial_qs = (
+                        scoped_qs.filter(current_location__isnull=False)
+                        .annotate(distance_m=Distance('current_location', cust_point))
+                        .order_by('distance_m', '-rating')[:50]
+                    )
+                    candidate_list = list(spatial_qs)
+            except Exception:
+                candidate_list = []
+
+            if not candidate_list:
+                candidate_list = list(scoped_qs[:100])
+                def pro_distance_score(p):
+                    if p.current_latitude is not None and p.current_longitude is not None:
+                        d = calculate_haversine_distance(cust_lat, cust_lng, p.current_latitude, p.current_longitude)
+                        return (0 if d <= 3.0 else 1, d, -float(p.rating))
+                    return (2, 999.0, -float(p.rating))
+
+                candidate_list.sort(key=pro_distance_score)
+        else:
+            candidate_list = list(target_qs.order_by('-rating')[:50])
 
         if not candidate_list:
             logger.warning(f"[DISPATCH ENGINE] No verified available professionals for Booking {booking_id}.")
             return False
-
-        cust_lat = cust_lng = None
-        if getattr(booking.address, 'location', None):
-            cust_lat = booking.address.location.y
-            cust_lng = booking.address.location.x
-
-        if cust_lat is not None and cust_lng is not None:
-            def pro_distance_score(p):
-                if p.current_latitude is not None and p.current_longitude is not None:
-                    d = calculate_haversine_distance(cust_lat, cust_lng, p.current_latitude, p.current_longitude)
-                    return (0 if d <= 3.0 else 1, d, -float(p.rating))
-                return (2, 999.0, -float(p.rating))
-
-            candidate_list.sort(key=pro_distance_score)
-        else:
-            candidate_list.sort(key=lambda p: -float(p.rating))
 
         for candidate in candidate_list:
             locked = (

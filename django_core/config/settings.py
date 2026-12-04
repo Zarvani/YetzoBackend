@@ -269,6 +269,12 @@ CELERY_RESULT_BACKEND = os.environ.get('CELERY_RESULT_BACKEND', REDIS_URL)
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_TIMEZONE = 'UTC'
+CELERY_BEAT_SCHEDULE = {
+    'generate-due-recurring-bookings-hourly': {
+        'task': 'apps.scheduling.tasks.generate_due_recurring_bookings',
+        'schedule': 3600.0,
+    },
+}
 
 # Elasticsearch Configuration
 ELASTICSEARCH_DSL = {

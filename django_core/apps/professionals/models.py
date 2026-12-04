@@ -1,5 +1,6 @@
 import uuid
 from django.db import models
+from django.contrib.gis.db import models as gis_models
 from django.conf import settings
 from apps.locations.models import Zone
 from apps.services.models import Category, Service
@@ -36,6 +37,7 @@ class ProfessionalProfile(models.Model):
     current_status = models.CharField(max_length=20, default='OFFLINE') # ONLINE, OFFLINE, BUSY, ON_JOB
     current_latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     current_longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    current_location = gis_models.PointField(null=True, blank=True, srid=4326)
     last_location_at = models.DateTimeField(null=True, blank=True)
     
     created_at = models.DateTimeField(auto_now_add=True)

@@ -1,17 +1,80 @@
 from decimal import Decimal
 from rest_framework import viewsets, permissions, status
+from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.decorators import action
 from django.utils import timezone
-from apps.users.permissions import IsPlatformAdminOrReadOnly
+from apps.users.permissions import IsPlatformAdmin, IsPlatformAdminOrReadOnly
 from apps.pricing.services import validate_and_calculate_coupon, round_inr
-from .models import Coupon, CouponUsage, MembershipPlan, UserMembership
+from .models import (
+    Coupon,
+    CouponUsage,
+    MembershipPlan,
+    UserMembership,
+    SystemSetting,
+    FeatureFlag,
+)
 from .serializers import (
     CouponSerializer,
     CouponUsageSerializer,
     MembershipPlanSerializer,
-    UserMembershipSerializer
+    UserMembershipSerializer,
+    SystemSettingSerializer,
+    FeatureFlagSerializer,
 )
+
+DEFAULT_SYSTEM_SETTINGS = {
+    'commission_rate': ('20', 'Platform Commission Rate (%)'),
+    'convenience_fee': ('49', 'Safety & Convenience Fee (INR)'),
+    'instant_timeout_mins': ('15', 'Yetzo Instant Arrival SLA (Minutes)'),
+    'bodycam_retention_hours': ('48', 'Yetzo Bodycam Retention (Hours)'),
+    'gst_rate': ('18', 'GST Tax Rate (%)'),
+}
+
+DEFAULT_FEATURE_FLAGS = [
+    {
+        'key': 'YETZO_BODYCAM_RECORDING',
+        'name': 'Yetzo Verified: Tamper-proof Bodycam Audio/Video',
+        'desc': 'Mandates field technician bodycam recording with 48h anonymized encrypted storage and customer safety badge.',
+        'benchmark': 'YETZO Benchmark',
+        'enabled': True,
+    },
+    {
+        'key': 'YETZO_INSTANT_15MIN_DISPATCH',
+        'name': 'Yetzo Instant 10-15 Min Arrival SLA Engine',
+        'desc': 'Enables quick-commerce micro-cluster dispatch algorithm with candidate sequencing and real-time countdown timer.',
+        'benchmark': 'YETZO INSTANT Benchmark',
+        'enabled': True,
+    },
+    {
+        'key': 'YETZO_30DAY_WARRANTY',
+        'name': 'Yetzo Certified 30-Day Free Re-work Service Guarantee',
+        'desc': 'Enables customer claim workflow with photographic evidence upload and free senior technician re-dispatch.',
+        'benchmark': 'YETZO CERTIFIED Benchmark',
+        'enabled': True,
+    },
+    {
+        'key': 'YETZO_CLUB_MEMBERSHIP',
+        'name': 'Yetzo Club Plus Membership Subscription Program',
+        'desc': 'Unlocks 15% flat chore discount, zero convenience/safety fees, and priority dispatch in booking queue.',
+        'benchmark': 'YETZO CERTIFIED Plus Benchmark',
+        'enabled': True,
+    },
+    {
+        'key': 'MULTI_CHORE_STACKING_DISCOUNT',
+        'name': 'Multi-Chore Task Stacking Bundle Discount',
+        'desc': 'Applies automated multi-service discount on cart subtotal when a homeowner books 2 or more distinct chore services.',
+        'benchmark': 'YETZO Stacking Benchmark',
+        'enabled': True,
+    },
+    {
+        'key': 'LIVE_GPS_MAP_TELEMETRY',
+        'name': 'Bi-Directional WebSocket GPS Driver Tracking',
+        'desc': 'Broadcasts partner GPS coordinates to customer map view in real time over Channels groups.',
+        'benchmark': 'Core Telemetry',
+        'enabled': True,
+    },
+]
 
 
 class CouponViewSet(viewsets.ModelViewSet):
@@ -54,3 +117,75 @@ class MembershipPlanViewSet(viewsets.ModelViewSet):
     queryset = MembershipPlan.objects.all()
     serializer_class = MembershipPlanSerializer
     permission_classes = [IsPlatformAdminOrReadOnly]
+
+
+class SystemSettingsView(APIView):
+    permission_classes = [IsPlatformAdmin]
+
+    def _ensure_defaults(self):
+        for key, (val, desc) in DEFAULT_SYSTEM_SETTINGS.items():
+            SystemSetting.objects.get_or_create(
+                key=key,
+                defaults={'value': val, 'description': desc},
+            )
+
+    def get(self, request):
+        self._ensure_defaults()
+        rows = SystemSetting.objects.all()
+        payload = {row.key: row.value for row in rows}
+        return Response({'success': True, 'data': payload})
+
+    def put(self, request):
+        return self.patch(request)
+
+    def patch(self, request):
+        self._ensure_defaults()
+        updated = {}
+        for key in DEFAULT_SYSTEM_SETTINGS:
+            if key in request.data:
+                raw = str(request.data.get(key)).strip()
+                try:
+                    num = float(raw)
+                except ValueError:
+                    return Response({'error': f'{key} must be numeric'}, status=status.HTTP_400_BAD_REQUEST)
+                if num < 0 or (key in ('commission_rate', 'gst_rate') and num > 100):
+                    return Response({'error': f'{key} out of valid range'}, status=status.HTTP_400_BAD_REQUEST)
+                obj, _ = SystemSetting.objects.update_or_create(
+                    key=key,
+                    defaults={
+                        'value': raw,
+                        'description': DEFAULT_SYSTEM_SETTINGS[key][1],
+                        'updated_by': request.user,
+                    },
+                )
+                updated[key] = obj.value
+
+        payload = {row.key: row.value for row in SystemSetting.objects.all()}
+        return Response({'success': True, 'data': payload, 'updated': updated})
+
+
+class FeatureFlagViewSet(viewsets.ModelViewSet):
+    queryset = FeatureFlag.objects.all()
+    serializer_class = FeatureFlagSerializer
+    permission_classes = [IsPlatformAdminOrReadOnly]
+
+    def _ensure_defaults(self):
+        for spec in DEFAULT_FEATURE_FLAGS:
+            FeatureFlag.objects.get_or_create(
+                key=spec['key'],
+                defaults={
+                    'name': spec['name'],
+                    'desc': spec['desc'],
+                    'benchmark': spec['benchmark'],
+                    'enabled': spec['enabled'],
+                },
+            )
+
+    def list(self, request, *args, **kwargs):
+        self._ensure_defaults()
+        qs = self.filter_queryset(self.get_queryset())
+        serializer = self.get_serializer(qs, many=True)
+        return Response({'success': True, 'data': serializer.data})
+
+    def perform_update(self, serializer):
+        serializer.save(updated_by=self.request.user)
