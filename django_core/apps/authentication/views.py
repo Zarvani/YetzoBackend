@@ -1,18 +1,40 @@
+import os
+import re
+import secrets
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from rest_framework import status
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework.permissions import AllowAny, IsAuthenticated
-from django.contrib.auth import authenticate, get_user_model
-from django.conf import settings
 from rest_framework_simplejwt.tokens import RefreshToken
-from django.core.cache import cache
-import random
-import os
 from twilio.rest import Client
-from .serializers import RegisterSerializer, AuthResponseSerializer, LoginSerializer, UserSerializer
+
+from apps.users.models import Role
+from .serializers import RegisterSerializer, UserSerializer
 
 User = get_user_model()
-from apps.users.models import Role
+
+
+def normalize_phone(phone):
+    """Normalize phone numbers consistently (strip formatting; default 10-digit Indian numbers to +91)."""
+    if not phone:
+        return ''
+    cleaned = re.sub(r'[\s\-()]', '', str(phone).strip())
+    if re.fullmatch(r'\d{10}', cleaned):
+        return f'+91{cleaned}'
+    return cleaned
+
+
+def _atomic_cache_incr(key, timeout):
+    cache.add(key, 0, timeout=timeout)
+    try:
+        return cache.incr(key)
+    except ValueError:
+        cache.set(key, 1, timeout=timeout)
+        return 1
+
 
 def get_tokens_for_user(user):
     refresh = RefreshToken.for_user(user)
@@ -21,133 +43,211 @@ def get_tokens_for_user(user):
         'access': str(refresh.access_token),
     }
 
+
+def get_client_ip(request):
+    # Only read rightmost trusted X-Forwarded-For hop when explicitly enabled behind a proxy;
+    # otherwise fall back to REMOTE_ADDR to prevent client IP-spoofing rate-limit bypasses.
+    if getattr(settings, 'TRUST_X_FORWARDED_FOR', False):
+        xff = request.META.get('HTTP_X_FORWARDED_FOR')
+        if xff:
+            return xff.split(',')[-1].strip()
+    return request.META.get('REMOTE_ADDR', '')
+
+
 class RegisterView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
-        serializer = RegisterSerializer(data=request.data)
+        data = request.data.copy()
+        if data.get('phone'):
+            data['phone'] = normalize_phone(data['phone'])
+        serializer = RegisterSerializer(data=data)
         if serializer.is_valid():
+            customer_role, _ = Role.objects.get_or_create(
+                name='CUSTOMER', defaults={'description': 'End-user customer'}
+            )
             user = serializer.save()
+            if not user.role:
+                user.role = customer_role
+                user.save(update_fields=['role'])
             tokens = get_tokens_for_user(user)
-            
             response_data = {
                 **tokens,
-                'user': UserSerializer(user).data
+                'user': UserSerializer(user).data,
             }
             return Response({"success": True, "data": response_data}, status=status.HTTP_201_CREATED)
         return Response({"success": False, "error": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
-
-
-def get_client_ip(request):
-    x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
-    if x_forwarded_for:
-        return x_forwarded_for.split(',')[0].strip()
-    return request.META.get('REMOTE_ADDR', '')
 
 
 class SendOTPView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
-        phone_number = request.data.get('phone_number')
-        if not phone_number:
-            return Response({"success": False, "error": "Phone number is required"}, status=status.HTTP_400_BAD_REQUEST)
+        phone_number = normalize_phone(request.data.get('phone_number'))
+        if not phone_number or not re.fullmatch(r'\+?\d{10,15}', phone_number):
+            return Response({"success": False, "error": "Valid phone number is required"}, status=status.HTTP_400_BAD_REQUEST)
 
         # 1. IP Rate Limiting (Max 15 requests per 10 mins per IP)
         client_ip = get_client_ip(request)
-        ip_count = cache.get(f"otp_ip_{client_ip}", 0)
-        if ip_count >= 15:
-            return Response({"success": False, "error": "Too many requests from this IP address. Please try again later."}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+        if _atomic_cache_incr(f"otp_ip_{client_ip}", timeout=600) > 15:
+            return Response(
+                {"success": False, "error": "Too many requests from this IP address. Please try again later."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
 
         # 2. Per-phone Cooldown (60 seconds)
-        if cache.get(f"otp_cooldown_{phone_number}"):
-            return Response({"success": False, "error": "Please wait 60 seconds before requesting another OTP."}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+        if not cache.add(f"otp_cooldown_{phone_number}", True, timeout=60):
+            return Response(
+                {"success": False, "error": "Please wait 60 seconds before requesting another OTP."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
 
         # 3. Per-phone Hourly Throttle (Max 5 OTP requests per hour)
-        phone_req_count = cache.get(f"otp_hourly_{phone_number}", 0)
-        if phone_req_count >= 5:
-            return Response({"success": False, "error": "Hourly OTP limit exceeded for this number. Please try again later."}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+        if _atomic_cache_incr(f"otp_hourly_{phone_number}", timeout=3600) > 5:
+            return Response(
+                {"success": False, "error": "Hourly OTP limit exceeded for this number. Please try again later."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
 
-        # Generate a 6-digit OTP
-        otp = str(random.randint(100000, 999999))
-        
+        # Generate a cryptographically secure 6-digit OTP
+        otp = str(100000 + secrets.randbelow(900000))
+
         # Store OTP in cache for 5 minutes
         cache.set(f"otp_{phone_number}", otp, timeout=300)
         cache.set(f"otp_attempts_{phone_number}", 0, timeout=300)
-        cache.set(f"otp_cooldown_{phone_number}", True, timeout=60)
-        cache.set(f"otp_hourly_{phone_number}", phone_req_count + 1, timeout=3600)
-        cache.set(f"otp_ip_{client_ip}", ip_count + 1, timeout=600)
 
-        # Send via Twilio if configured
         account_sid = os.environ.get('TWILIO_ACCOUNT_SID')
         auth_token = os.environ.get('TWILIO_AUTH_TOKEN')
         messaging_service_sid = os.environ.get('TWILIO_SERVICE_SID')
-        
+
         if account_sid and auth_token and not account_sid.startswith('AC_fake'):
             try:
                 client = Client(account_sid, auth_token)
                 message = client.messages.create(
                     messaging_service_sid=messaging_service_sid,
                     body=f"Your Yetzo verification code is {otp}. Do not share this with anyone.",
-                    to=phone_number
+                    to=phone_number,
                 )
                 return Response({"success": True, "message": "OTP sent successfully", "sid": message.sid})
             except Exception as e:
                 return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        else:
-            # Fallback for dev / staging / sandboxes
-            return Response({"success": True, "message": "OTP sent successfully (Simulated mode for testing)"})
+        return Response({"success": True, "message": "OTP sent successfully (Simulated mode for testing)"})
 
 
 class VerifyOTPView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
-        phone_number = request.data.get('phone_number')
-        otp_input = request.data.get('otp')
-        
+        phone_number = normalize_phone(request.data.get('phone_number'))
+        otp_input = str(request.data.get('otp', '')).strip()
+
         if not phone_number or not otp_input:
             return Response({"success": False, "error": "Phone number and OTP required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Brute force protection: max 5 attempts per OTP
-        attempts = cache.get(f"otp_attempts_{phone_number}", 0)
-        if attempts >= 5:
+        # Atomic brute-force protection: max 5 attempts per OTP
+        attempts_key = f"otp_attempts_{phone_number}"
+        attempts = _atomic_cache_incr(attempts_key, timeout=300)
+        if attempts > 5:
             cache.delete(f"otp_{phone_number}")
-            return Response({"success": False, "error": "Maximum verification attempts exceeded. Please request a new OTP."}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+            return Response(
+                {"success": False, "error": "Maximum verification attempts exceeded. Please request a new OTP."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
 
         cached_otp = cache.get(f"otp_{phone_number}")
-        is_valid_otp = (cached_otp and str(cached_otp) == str(otp_input)) or (
-            getattr(settings, 'DEBUG', False) and str(otp_input) in ['123456', '000000']
-        )
-        
-        if is_valid_otp:
-            # OTP verified, cleanup cache
+        if cached_otp and secrets.compare_digest(str(cached_otp), otp_input):
             cache.delete(f"otp_{phone_number}")
-            cache.delete(f"otp_attempts_{phone_number}")
-            
-            # Find or Create Default Customer Role
-            customer_role, _ = Role.objects.get_or_create(name='CUSTOMER', defaults={'description': 'End-user customer'})
-            
-            # Find or Create User
-            user, created = User.objects.get_or_create(phone=phone_number, defaults={
-                'role': customer_role
-            })
-            
+            cache.delete(attempts_key)
+
+            customer_role, _ = Role.objects.get_or_create(
+                name='CUSTOMER', defaults={'description': 'End-user customer'}
+            )
+            user, created = User.objects.get_or_create(
+                phone=phone_number,
+                defaults={'role': customer_role},
+            )
+            if not user.is_active:
+                return Response(
+                    {"success": False, "error": "Account is suspended or inactive."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
             tokens = get_tokens_for_user(user)
             response_data = {
                 **tokens,
-                'user': UserSerializer(user).data
+                'user': UserSerializer(user).data,
             }
             return Response({"success": True, "data": response_data, "is_new_user": created}, status=status.HTTP_200_OK)
-            
-        # Increment failed attempts
-        cache.set(f"otp_attempts_{phone_number}", attempts + 1, timeout=300)
-        return Response({"success": False, "error": f"Invalid or expired OTP ({4 - attempts} attempts remaining)"}, status=status.HTTP_401_UNAUTHORIZED)
+
+        remaining = max(0, 5 - attempts)
+        return Response(
+            {"success": False, "error": f"Invalid or expired OTP ({remaining} attempts remaining)"},
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
+
+
+class ResetPasswordWithOTPView(APIView):
+    """Verify OTP and atomically reset password for an active account."""
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        phone_number = normalize_phone(request.data.get('phone_number') or request.data.get('phone') or '')
+        otp_input = str(request.data.get('otp', '')).strip()
+        new_password = request.data.get('new_password') or request.data.get('password') or ''
+
+        if not phone_number or not otp_input or not new_password:
+            return Response(
+                {"success": False, "error": "phone_number, otp, and new_password are required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        attempts_key = f"otp_attempts_{phone_number}"
+        cache.add(attempts_key, 0, timeout=300)
+        try:
+            attempts = cache.incr(attempts_key)
+        except ValueError:
+            cache.set(attempts_key, 1, timeout=300)
+            attempts = 1
+
+        if attempts > 5:
+            return Response(
+                {"success": False, "error": "Too many failed OTP attempts. Please request a new OTP."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        cached_otp = cache.get(f"otp_{phone_number}")
+        if not cached_otp or not secrets.compare_digest(str(cached_otp), otp_input):
+            remaining = max(0, 5 - attempts)
+            return Response(
+                {"success": False, "error": f"Invalid or expired OTP ({remaining} attempts remaining)"},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        user = User.objects.filter(phone=phone_number, is_active=True).first()
+        if not user:
+            return Response(
+                {"success": False, "error": "No active account found for this phone number."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        from django.contrib.auth.password_validation import validate_password
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        try:
+            validate_password(new_password, user=user)
+        except DjangoValidationError as exc:
+            return Response({"success": False, "error": " ".join(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
+
+        cache.delete(f"otp_{phone_number}")
+        cache.delete(attempts_key)
+        user.set_password(new_password)
+        user.save(update_fields=['password'])
+
+        return Response({"success": True, "message": "Password reset successfully."})
 
 
 class MeView(APIView):
     permission_classes = [IsAuthenticated]
-    
+
     def get(self, request):
         serializer = UserSerializer(request.user)
         return Response({"success": True, "data": {"user": serializer.data}})

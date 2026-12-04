@@ -8,7 +8,7 @@ class ProfessionalDocumentSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProfessionalDocument
         fields = '__all__'
-        read_only_fields = ('is_verified', 'verified_at')
+        read_only_fields = ('profile', 'is_verified', 'verified_at')
 
 
 class ProfessionalSkillSerializer(serializers.ModelSerializer):
@@ -18,13 +18,14 @@ class ProfessionalSkillSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProfessionalSkill
         fields = '__all__'
-        read_only_fields = ('is_verified',)
+        read_only_fields = ('profile', 'is_verified',)
 
 
 class ProfessionalAvailabilitySerializer(serializers.ModelSerializer):
     class Meta:
         model = ProfessionalAvailability
         fields = '__all__'
+        read_only_fields = ('profile',)
 
 
 class ProfessionalZoneSerializer(serializers.ModelSerializer):
@@ -33,6 +34,7 @@ class ProfessionalZoneSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProfessionalZone
         fields = '__all__'
+        read_only_fields = ('profile',)
 
 
 class ProfessionalProfileSerializer(serializers.ModelSerializer):
@@ -49,6 +51,6 @@ class ProfessionalProfileSerializer(serializers.ModelSerializer):
         model = ProfessionalProfile
         fields = '__all__'
         read_only_fields = (
-            'kyc_status', 'rating', 'total_reviews', 'total_jobs_completed',
-            'acceptance_rate', 'completion_rate', 'cancellation_rate'
+            'user', 'kyc_status', 'is_online', 'current_status', 'rating', 'total_reviews',
+            'total_jobs_completed', 'acceptance_rate', 'completion_rate', 'cancellation_rate'
         )

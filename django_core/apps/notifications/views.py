@@ -2,6 +2,7 @@ from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
+from apps.users.permissions import IsInternalWebhookOrAdmin
 from .models import Notification
 from .serializers import NotificationSerializer
 import os
@@ -43,13 +44,18 @@ class MarkNotificationReadView(APIView):
 class InternalSendNotificationView(APIView):
     """
     Internal API used by Celery or other microservices to trigger a notification.
-    In production, this should be protected by an internal API key or VPC.
+    Protected by HMAC internal signature or platform admin RBAC.
     """
+    permission_classes = [IsInternalWebhookOrAdmin]
+
     def post(self, request):
         user_id = request.data.get('user_id')
         title = request.data.get('title')
         body = request.data.get('body')
         channel = request.data.get('channel', 'IN_APP')
+
+        if not user_id or not title or not body:
+            return Response({"error": "user_id, title, and body are required"}, status=status.HTTP_400_BAD_REQUEST)
         
         from django.contrib.auth import get_user_model
         User = get_user_model()

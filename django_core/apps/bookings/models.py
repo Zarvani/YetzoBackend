@@ -41,6 +41,7 @@ class Booking(models.Model):
     is_instant = models.BooleanField(default=False)
     is_verified_session = models.BooleanField(default=False, help_text="Yetzo Verified: Encrypted bodycam session recording")
     cancellation_reason = models.TextField(blank=True, null=True)
+    metadata = models.JSONField(default=dict, blank=True)
     
     # Location
     address = models.ForeignKey(Address, on_delete=models.PROTECT)

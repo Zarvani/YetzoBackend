@@ -1,20 +1,17 @@
 from rest_framework import generics
-from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.permissions import IsAuthenticated
+from apps.users.permissions import IsPlatformAdmin, IsPlatformAdminOrReadOnly
 from .models import Address, City, Zone, Area
 from .serializers import AddressSerializer, CitySerializer, ZoneSerializer, AreaSerializer
 
 class CityListCreateView(generics.ListCreateAPIView):
     queryset = City.objects.all().order_by('name')
     serializer_class = CitySerializer
-
-    def get_permissions(self):
-        if self.request.method == 'GET':
-            return [AllowAny()]
-        return [IsAuthenticated()]
+    permission_classes = [IsPlatformAdminOrReadOnly]
 
     def list(self, request, *args, **kwargs):
         from django.core.cache import cache
-        cache_key = "yetzo_active_cities_v1"
+        cache_key = f"yetzo_active_cities_v1_{request.get_full_path()}"
         cached_data = cache.get(cache_key)
         if cached_data is not None:
             from rest_framework.response import Response
@@ -27,27 +24,28 @@ class CityListCreateView(generics.ListCreateAPIView):
 
     def perform_create(self, serializer):
         from django.core.cache import cache
-        cache.delete("yetzo_active_cities_v1")
+        cache.delete("yetzo_active_cities_v1_/api/v1/locations/cities/")
         serializer.save()
 
 class CityDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = City.objects.all()
     serializer_class = CitySerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsPlatformAdmin]
     lookup_field = 'id'
 
     def perform_update(self, serializer):
         from django.core.cache import cache
-        cache.delete("yetzo_active_cities_v1")
+        cache.delete("yetzo_active_cities_v1_/api/v1/locations/cities/")
         serializer.save()
 
     def perform_destroy(self, instance):
         from django.core.cache import cache
-        cache.delete("yetzo_active_cities_v1")
+        cache.delete("yetzo_active_cities_v1_/api/v1/locations/cities/")
         instance.delete()
 
 class ZoneListCreateView(generics.ListCreateAPIView):
     serializer_class = ZoneSerializer
+    permission_classes = [IsPlatformAdminOrReadOnly]
 
     def get_queryset(self):
         qs = Zone.objects.all().select_related('city').order_by('name')
@@ -56,15 +54,10 @@ class ZoneListCreateView(generics.ListCreateAPIView):
             qs = qs.filter(city_id=city_id)
         return qs
 
-    def get_permissions(self):
-        if self.request.method == 'GET':
-            return [AllowAny()]
-        return [IsAuthenticated()]
-
 class ZoneDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = Zone.objects.all()
     serializer_class = ZoneSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsPlatformAdmin]
     lookup_field = 'id'
 
 class AddressListCreateView(generics.ListCreateAPIView):
@@ -72,7 +65,7 @@ class AddressListCreateView(generics.ListCreateAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return Address.objects.filter(user=self.request.user).select_related('city', 'area')
+        return Address.objects.filter(user=self.request.user).select_related('area')
 
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)

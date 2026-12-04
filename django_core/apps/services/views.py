@@ -3,12 +3,12 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny
 from django.shortcuts import get_object_or_404
+from apps.users.permissions import IsPlatformAdmin
 from .models import Category, Subcategory, Service, ServiceQuestion, ServiceAvailability
 from .serializers import (
     CategorySerializer, SubcategorySerializer, ServiceSerializer, ServiceQuestionSerializer
 )
 from apps.locations.models import City, Zone
-from rest_framework.permissions import IsAuthenticated
 from .documents import ServiceDocument
 
 class SystemPingView(APIView):
@@ -17,25 +17,15 @@ class SystemPingView(APIView):
         return Response({"status": "ok", "message": "YETZO Core Systems Online", "version": "1.0.0"})
 
 class AdminServiceListCreateView(generics.ListCreateAPIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsPlatformAdmin]
     serializer_class = ServiceSerializer
-    
-    def get_queryset(self):
-        u = self.request.user
-        if u.is_staff or u.is_superuser or (hasattr(u, 'role') and u.role and u.role.name in ['ADMIN', 'OPERATIONS_MANAGER']):
-            return Service.objects.select_related('category', 'subcategory').prefetch_related('variants', 'addons', 'pricing_rules').order_by('-created_at')
-        return Service.objects.none()
+    queryset = Service.objects.select_related('category', 'subcategory').prefetch_related('variants', 'addons', 'pricing_rules').order_by('-created_at')
 
 class AdminServiceDetailView(generics.RetrieveUpdateDestroyAPIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsPlatformAdmin]
     serializer_class = ServiceSerializer
     lookup_field = 'id'
-    
-    def get_queryset(self):
-        u = self.request.user
-        if u.is_staff or u.is_superuser or (hasattr(u, 'role') and u.role and u.role.name in ['ADMIN', 'OPERATIONS_MANAGER']):
-            return Service.objects.select_related('category', 'subcategory').prefetch_related('variants', 'addons', 'pricing_rules')
-        return Service.objects.none()
+    queryset = Service.objects.select_related('category', 'subcategory').prefetch_related('variants', 'addons', 'pricing_rules')
 
 class CategoryListView(generics.ListAPIView):
     permission_classes = [AllowAny]
@@ -47,7 +37,7 @@ class CategoryListView(generics.ListAPIView):
 
     def list(self, request, *args, **kwargs):
         from django.core.cache import cache
-        cache_key = "yetzo_active_categories_v1"
+        cache_key = f"yetzo_active_categories_v1_{request.get_full_path()}"
         cached_data = cache.get(cache_key)
         if cached_data is not None:
             return Response(cached_data)
@@ -99,15 +89,18 @@ class ServiceListView(generics.ListAPIView):
                     fields=['name^3', 'description', 'category_name^2'], 
                     fuzziness='AUTO'
                 )
-                queryset = search.to_queryset().exclude(status='ARCHIVED')
+                queryset = search.to_queryset().filter(status='ACTIVE').select_related(
+                    'category', 'subcategory'
+                ).prefetch_related('variants', 'addons', 'pricing_rules')
             except Exception:
                 from django.db.models import Q
                 queryset = Service.objects.filter(
-                    Q(name__icontains=query) | Q(description__icontains=query)
-                ).exclude(status='ARCHIVED')
+                    Q(name__icontains=query) | Q(description__icontains=query),
+                    status='ACTIVE'
+                ).select_related('category', 'subcategory').prefetch_related('variants', 'addons', 'pricing_rules')
         else:
             # Fallback to standard DB if no search term provided
-            queryset = Service.objects.exclude(status='ARCHIVED').select_related('category', 'subcategory').prefetch_related('variants', 'addons', 'pricing_rules').order_by('name')
+            queryset = Service.objects.filter(status='ACTIVE').select_related('category', 'subcategory').prefetch_related('variants', 'addons', 'pricing_rules').order_by('name')
             
         if category_slug:
             queryset = queryset.filter(category__slug=category_slug)
@@ -123,14 +116,14 @@ class ServiceDetailView(generics.RetrieveAPIView):
     permission_classes = [AllowAny]
     throttle_classes = []
     serializer_class = ServiceSerializer
-    queryset = Service.objects.exclude(status='ARCHIVED')
+    queryset = Service.objects.filter(status='ACTIVE')
 
     def get_object(self):
         lookup = self.kwargs.get('slug') or self.kwargs.get('id')
         try:
-            return Service.objects.exclude(status='ARCHIVED').get(id=lookup)
+            return Service.objects.filter(status='ACTIVE').get(id=lookup)
         except (Service.DoesNotExist, ValueError, Exception):
-            return get_object_or_404(Service.objects.exclude(status='ARCHIVED'), slug=lookup)
+            return get_object_or_404(Service.objects.filter(status='ACTIVE'), slug=lookup)
 
 class ServiceQuestionsView(generics.ListAPIView):
     permission_classes = [AllowAny]
@@ -138,7 +131,7 @@ class ServiceQuestionsView(generics.ListAPIView):
     
     def get_queryset(self):
         service_id = self.kwargs['service_id']
-        return ServiceQuestion.objects.filter(service_id=service_id)
+        return ServiceQuestion.objects.filter(service_id=service_id).prefetch_related('options')
 
 class CheckServiceabilityView(APIView):
     permission_classes = [AllowAny]

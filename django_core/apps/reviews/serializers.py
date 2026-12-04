@@ -9,7 +9,7 @@ class ReviewSerializer(serializers.ModelSerializer):
 class ReviewCreateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Review
-        fields = ['booking', 'professional', 'service', 'rating', 'text']
+        fields = ['booking', 'rating', 'text']
 
 
 class WarrantyClaimSerializer(serializers.ModelSerializer):

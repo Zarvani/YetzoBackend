@@ -19,6 +19,8 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+yetzofirebase.json
+*.firebase.json
 
 # IDE / OS
 .vscode/

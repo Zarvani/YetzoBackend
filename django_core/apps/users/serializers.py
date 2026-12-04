@@ -14,7 +14,7 @@ class RoleSerializer(serializers.ModelSerializer):
         fields = ('id', 'name', 'description', 'created_at', 'user_count')
 
     def get_user_count(self, obj):
-        return obj.user_set.count()
+        return obj.users.count()
 
 class UserAdminSerializer(serializers.ModelSerializer):
     role_name = serializers.CharField(source='role.name', read_only=True)

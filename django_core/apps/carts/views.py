@@ -1,59 +1,44 @@
-import random
+import secrets
 import string
+from decimal import Decimal
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import viewsets, permissions, status
-from rest_framework.response import Response
 from rest_framework.decorators import action
-from .models import Cart, CartItem
-from .serializers import CartSerializer, CartItemSerializer
+from rest_framework.response import Response
+
 from apps.bookings.models import Booking, BookingItem, BookingStatusHistory
 from apps.bookings.serializers import BookingSerializer
 from apps.locations.models import Address
-from apps.pricing.models import ServicePricingRule
-from apps.admin_core.models import UserMembership
-from apps.bookings.tasks import dispatch_booking_to_professionals
+from apps.pricing.services import calculate_order_totals, resolve_service_unit_price, round_inr
+from .models import Cart, CartItem
+from .serializers import CartSerializer, CartItemSerializer
+
 
 def generate_booking_reference():
-    return 'YZ' + ''.join(random.choices(string.ascii_uppercase + string.digits, k=8))
+    alphabet = string.ascii_uppercase + string.digits
+    return 'YZ' + ''.join(secrets.choice(alphabet) for _ in range(8))
+
 
 def recalculate_cart(cart):
-    """
-    Recalculates cart subtotal, multi-chore stacking discount (Pronto style),
-    membership discount (UC Plus style), GST (18%), and platform fee.
-    """
-    items = cart.items.all()
-    subtotal = sum(item.total_price for item in items)
-    
-    # 1. Multi-chore stacking bundle discount (Yetzo style):
-    # 10% discount when 2 or more chores are stacked in a single visit
-    chore_discount = 0
-    if items.count() >= 2:
-        chore_discount = int(subtotal * 0.10)
-    
-    # 2. UC Plus Membership discount (15% off)
-    is_member = UserMembership.objects.filter(
-        user=cart.user, is_active=True, end_date__gte=timezone.now()
-    ).exists()
-    membership_discount = 0
-    if is_member:
-        membership_discount = int((subtotal - chore_discount) * 0.15)
-        
-    discount = chore_discount + membership_discount
-    discounted_subtotal = max(0, subtotal - discount)
-    
-    # 3. GST Tax (18%)
-    tax = int(discounted_subtotal * 0.18)
-    
-    # 4. Platform fee (₹49, waived for members or empty cart)
-    service_fee = 0 if is_member or subtotal == 0 else 49
-    
-    cart.subtotal = subtotal
-    cart.discount = discount
-    cart.tax = tax
-    cart.service_fee = service_fee
-    cart.total = discounted_subtotal + tax + service_fee
-    cart.save()
+    """Recalculates cart totals using the centralized pricing service."""
+    items = list(cart.items.select_related('service', 'variant').all())
+    subtotal = sum((Decimal(item.total_price) for item in items), Decimal('0'))
+    first_service = items[0].service if items else None
+
+    totals = calculate_order_totals(
+        user=cart.user,
+        items_subtotal=subtotal,
+        item_count=len(items),
+        service=first_service,
+    )
+
+    cart.subtotal = totals['subtotal']
+    cart.discount = totals['discount']
+    cart.tax = totals['taxes']
+    cart.service_fee = totals['platform_fee']
+    cart.total = totals['total_amount']
+    cart.save(update_fields=['subtotal', 'discount', 'tax', 'service_fee', 'total', 'updated_at'])
     return cart
 
 
@@ -62,7 +47,7 @@ class CartViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return Cart.objects.filter(user=self.request.user)
+        return Cart.objects.filter(user=self.request.user).prefetch_related('items', 'items__service', 'items__variant')
 
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)
@@ -77,14 +62,9 @@ class CartViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['post'])
     def checkout(self, request):
         """
-        Creates a Booking from the active Cart items (multi-chore stack).
-        Accepts: address_id, scheduled_date, scheduled_time, is_instant, is_verified_session
+        Creates a PENDING_PAYMENT Booking from the active Cart items.
+        Payment capture via Razorpay webhook transitions the booking to CONFIRMED/SEARCHING.
         """
-        cart, _ = Cart.objects.get_or_create(user=request.user)
-        items = cart.items.all()
-        if not items.exists():
-            return Response({"success": False, "error": "Cart is empty."}, status=status.HTTP_400_BAD_REQUEST)
-
         address_id = request.data.get('address_id')
         if not address_id:
             return Response({"success": False, "error": "address_id is required."}, status=status.HTTP_400_BAD_REQUEST)
@@ -94,18 +74,45 @@ class CartViewSet(viewsets.ModelViewSet):
         except Address.DoesNotExist:
             return Response({"success": False, "error": "Address not found or unauthorized."}, status=status.HTTP_404_NOT_FOUND)
 
-        recalculate_cart(cart)
-
         with transaction.atomic():
-            first_service = items.first().service
-            is_instant = request.data.get('is_instant', False)
-            is_verified_session = request.data.get('is_verified_session', False)
-            
+            cart, _ = Cart.objects.select_for_update().get_or_create(user=request.user)
+            items = list(cart.items.select_related('service', 'variant').all())
+            if not items:
+                return Response({"success": False, "error": "Cart is empty."}, status=status.HTTP_400_BAD_REQUEST)
+
+            # Recompute item unit prices authoritatively before creating booking
+            for item in items:
+                unit_price = round_inr(resolve_service_unit_price(item.service, variant=item.variant))
+                total_price = unit_price * max(1, item.quantity)
+                if item.unit_price != unit_price or item.total_price != total_price:
+                    item.unit_price = unit_price
+                    item.total_price = total_price
+                    item.save(update_fields=['unit_price', 'total_price'])
+
+            recalculate_cart(cart)
+
+            first_service = items[0].service
+            is_instant = bool(request.data.get('is_instant', False))
+            is_verified_session = bool(request.data.get('is_verified_session', False))
+            coupon_code = request.data.get('coupon_code')
+
+            try:
+                totals = calculate_order_totals(
+                    user=request.user,
+                    items_subtotal=Decimal(cart.subtotal),
+                    item_count=len(items),
+                    coupon_code=coupon_code,
+                    service=first_service,
+                )
+            except ValueError as e:
+                return Response({"success": False, "error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
             scheduled_date = request.data.get('scheduled_date')
             scheduled_time = request.data.get('scheduled_time')
             if is_instant:
-                scheduled_date = timezone.now().date()
-                scheduled_time = timezone.now().time()
+                now_local = timezone.localtime()
+                scheduled_date = now_local.date()
+                scheduled_time = now_local.time()
 
             booking = Booking.objects.create(
                 booking_reference=generate_booking_reference(),
@@ -116,14 +123,14 @@ class CartViewSet(viewsets.ModelViewSet):
                 is_verified_session=is_verified_session,
                 scheduled_date=scheduled_date,
                 scheduled_time=scheduled_time,
-                start_otp=f"{random.randint(1000, 9999)}",
-                end_otp=f"{random.randint(1000, 9999)}",
-                base_price=cart.subtotal,
-                discount=cart.discount,
-                taxes=cart.tax,
-                platform_fee=cart.service_fee,
-                total_amount=cart.total,
-                status='PENDING_PAYMENT'
+                start_otp=f"{1000 + secrets.randbelow(9000)}",
+                end_otp=f"{1000 + secrets.randbelow(9000)}",
+                base_price=totals['subtotal'],
+                discount=totals['discount'],
+                taxes=totals['taxes'],
+                platform_fee=totals['platform_fee'],
+                total_amount=totals['total_amount'],
+                status='PENDING_PAYMENT',
             )
 
             for item in items:
@@ -131,31 +138,28 @@ class CartViewSet(viewsets.ModelViewSet):
                     booking=booking,
                     variant=item.variant,
                     quantity=item.quantity,
-                    price_at_booking=item.total_price
+                    price_at_booking=item.total_price,
                 )
+
+            if totals.get('coupon'):
+                from apps.admin_core.models import CouponUsage
+                CouponUsage.objects.create(coupon=totals['coupon'], user=request.user, booking=booking)
 
             BookingStatusHistory.objects.create(
                 booking=booking,
                 old_status='NONE',
                 new_status='PENDING_PAYMENT',
                 changed_by=request.user,
-                reason="Created via Cart Checkout with Multi-Chore Stacking"
+                reason="Created via Cart Checkout with Multi-Chore Stacking",
             )
 
-            # Clear cart
             cart.items.all().delete()
             recalculate_cart(cart)
 
-            # If instant booking, transition to SEARCHING and trigger candidate dispatch immediately
-            if is_instant:
-                booking.status = 'SEARCHING'
-                booking.save(update_fields=['status'])
-                dispatch_booking_to_professionals.delay(booking.id)
-
-            return Response({
-                "success": True,
-                "data": BookingSerializer(booking).data
-            }, status=status.HTTP_201_CREATED)
+            return Response(
+                {"success": True, "data": BookingSerializer(booking).data},
+                status=status.HTTP_201_CREATED,
+            )
 
 
 class CartItemViewSet(viewsets.ModelViewSet):
@@ -163,34 +167,29 @@ class CartItemViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return CartItem.objects.filter(cart__user=self.request.user)
+        return CartItem.objects.filter(cart__user=self.request.user).select_related('service', 'variant')
 
     def perform_create(self, serializer):
         cart, _ = Cart.objects.get_or_create(user=self.request.user)
-        # Determine unit price if not explicitly provided
-        unit_price = serializer.validated_data.get('unit_price')
-        if not unit_price or unit_price == 0:
-            service = serializer.validated_data.get('service')
-            pricing_rule = ServicePricingRule.objects.filter(service=service, is_active=True).first()
-            if pricing_rule:
-                unit_price = pricing_rule.base_price
-            else:
-                unit_price = 499
-
-        qty = serializer.validated_data.get('quantity', 1)
+        service = serializer.validated_data.get('service')
+        variant = serializer.validated_data.get('variant')
+        qty = max(1, int(serializer.validated_data.get('quantity', 1)))
+        unit_price = round_inr(resolve_service_unit_price(service, variant=variant))
         total_price = unit_price * qty
-        item = serializer.save(cart=cart, unit_price=unit_price, total_price=total_price)
+        serializer.save(cart=cart, unit_price=unit_price, quantity=qty, total_price=total_price)
         recalculate_cart(cart)
 
     def perform_update(self, serializer):
-        qty = serializer.validated_data.get('quantity', serializer.instance.quantity)
-        unit_price = serializer.validated_data.get('unit_price', serializer.instance.unit_price)
+        instance = serializer.instance
+        qty = max(1, int(serializer.validated_data.get('quantity', instance.quantity)))
+        service = serializer.validated_data.get('service', instance.service)
+        variant = serializer.validated_data.get('variant', instance.variant)
+        unit_price = round_inr(resolve_service_unit_price(service, variant=variant))
         total_price = unit_price * qty
-        item = serializer.save(unit_price=unit_price, total_price=total_price)
+        item = serializer.save(unit_price=unit_price, quantity=qty, total_price=total_price)
         recalculate_cart(item.cart)
 
     def perform_destroy(self, instance):
         cart = instance.cart
         instance.delete()
         recalculate_cart(cart)
-

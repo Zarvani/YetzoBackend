@@ -3,22 +3,23 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from .models import UserDevice, Role, User
+from .permissions import IsPlatformAdmin
 from .serializers import RoleSerializer, UserAdminSerializer
 import uuid
 
 class RoleListCreateView(generics.ListCreateAPIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsPlatformAdmin]
     serializer_class = RoleSerializer
     queryset = Role.objects.all().order_by('name')
 
 class RoleDetailView(generics.RetrieveUpdateDestroyAPIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsPlatformAdmin]
     serializer_class = RoleSerializer
     queryset = Role.objects.all()
     lookup_field = 'id'
 
 class UserAdminListView(generics.ListAPIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsPlatformAdmin]
     serializer_class = UserAdminSerializer
     queryset = User.objects.select_related('role').all().order_by('-date_joined')
 

@@ -1,37 +1,29 @@
-from django.urls import reverse
-from rest_framework.test import APITestCase
-from rest_framework import status
-from django.contrib.auth import get_user_model
-from apps.bookings.models import Booking
-from apps.services.models import Service, Category
-from apps.locations.models import Address
-from apps.payments.models import Payment
+import hashlib
+import hmac
 import json
+from unittest.mock import patch
+from django.contrib.auth import get_user_model
+from django.test import override_settings
+from rest_framework import status
+from rest_framework.test import APITestCase
+
+from apps.bookings.models import Booking
+from apps.locations.models import Address
+from apps.payments.models import EscrowLedger, Payment
+from apps.services.models import Category, Service
 
 User = get_user_model()
 
-class RazorpayWebhookIdempotencyTests(APITestCase):
+
+class RazorpayWebhookEscrowTests(APITestCase):
     def setUp(self):
-        self.user = User.objects.create_user(
-            email="test2@yetzo.com",
-            phone="+919999999998",
-            password="password"
-        )
+        self.user = User.objects.create_user(email="test2@yetzo.com", phone="+919999999998", password="Password123!")
         self.category = Category.objects.create(name="Cleaning", slug="cleaning")
         self.service = Service.objects.create(
-            category=self.category,
-            name="Deep Cleaning",
-            slug="deep-cleaning",
-            starting_price=1000, 
-            estimated_duration_minutes=120
+            category=self.category, name="Deep Cleaning", slug="deep-cleaning", starting_price=1000, estimated_duration_minutes=120
         )
         self.address = Address.objects.create(
-            user=self.user,
-            house_flat="Flat 101",
-            street="123 Test St",
-            city="Testville",
-            state="Karnataka",
-            pincode="123456"
+            user=self.user, house_flat="Flat 101", street="123 Test St", city="Testville", state="Karnataka", pincode="123456"
         )
         self.booking = Booking.objects.create(
             booking_reference="YZ-TEST-PAY",
@@ -39,22 +31,17 @@ class RazorpayWebhookIdempotencyTests(APITestCase):
             service=self.service,
             address=self.address,
             status='PENDING_PAYMENT',
-            total_amount=100000
+            total_amount=1000,
         )
         self.payment = Payment.objects.create(
-            booking=self.booking,
-            user=self.user,
-            amount=100000,
-            provider_order_id='order_test123',
-            status='INITIATED'
+            booking=self.booking, user=self.user, amount=1000, provider_order_id='order_test123', status='INITIATED'
         )
         self.webhook_url = '/api/v1/payments/webhook/'
 
-    def test_idempotent_webhook_processing(self):
-        """
-        Verify that receiving the exact same Razorpay webhook twice
-        does not double-update records or crash the system, enforcing idempotency.
-        """
+    @override_settings()
+    @patch('razorpay.Client')
+    def test_webhook_creates_escrow_and_is_idempotent(self, mock_rzp_client):
+        mock_rzp_client.return_value.utility.verify_webhook_signature.return_value = True
         payload = {
             "event": "payment.captured",
             "payload": {
@@ -62,20 +49,21 @@ class RazorpayWebhookIdempotencyTests(APITestCase):
                     "entity": {
                         "id": "pay_test123",
                         "order_id": "order_test123",
-                        "status": "captured"
+                        "amount": 100000,
+                        "currency": "INR",
+                        "status": "captured",
                     }
                 }
-            }
+            },
         }
-        
-        # In a real test, we would mock razorpay client's signature verification.
-        # Assuming we bypass or mock it for test logic:
-        # Request 1
-        response1 = self.client.post(self.webhook_url, data=payload, format='json', HTTP_X_RAZORPAY_SIGNATURE='test')
-        
-        # Request 2 (Duplicate Webhook)
-        response2 = self.client.post(self.webhook_url, data=payload, format='json', HTTP_X_RAZORPAY_SIGNATURE='test')
-        
-        # Even if signature fails due to mock, we are looking for the API's graceful handling (e.g. 200 OK or 400 Bad Request, not 500)
-        self.assertNotEqual(response1.status_code, 500)
-        self.assertNotEqual(response2.status_code, 500)
+        with patch.dict('os.environ', {'RAZORPAY_WEBHOOK_SECRET': 'test_secret'}):
+            res1 = self.client.post(self.webhook_url, data=payload, format='json', HTTP_X_RAZORPAY_SIGNATURE='valid_sig')
+            res2 = self.client.post(self.webhook_url, data=payload, format='json', HTTP_X_RAZORPAY_SIGNATURE='valid_sig')
+
+        self.assertEqual(res1.status_code, status.HTTP_200_OK)
+        self.assertEqual(res2.status_code, status.HTTP_200_OK)
+        self.payment.refresh_from_db()
+        self.booking.refresh_from_db()
+        self.assertEqual(self.payment.status, 'CAPTURED')
+        self.assertEqual(self.booking.status, 'CONFIRMED')
+        self.assertEqual(EscrowLedger.objects.filter(booking=self.booking, status='HELD').count(), 1)

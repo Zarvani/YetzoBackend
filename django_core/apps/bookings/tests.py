@@ -1,78 +1,69 @@
-from django.test import TestCase, TransactionTestCase
+from django.test import TransactionTestCase
 from django.contrib.auth import get_user_model
-from django.db import transaction
+from rest_framework import status
+from rest_framework.test import APIClient
+
 from apps.bookings.models import Booking
-from apps.services.models import Service, Category
+from apps.bookings.tasks import dispatch_booking_to_professionals
 from apps.locations.models import Address
-import threading
-import time
+from apps.professionals.models import ProfessionalProfile
+from apps.services.models import Category, Service
+from apps.users.models import Role
 
 User = get_user_model()
 
-class BookingAtomicityTests(TransactionTestCase):
+
+class BookingStateAndDispatchTests(TransactionTestCase):
     def setUp(self):
-        self.user = User.objects.create_user(
-            email="test@yetzo.com",
-            phone="+919999999999",
-            password="password"
+        self.cust_role, _ = Role.objects.get_or_create(name='CUSTOMER')
+        self.pro_role, _ = Role.objects.get_or_create(name='PROFESSIONAL')
+        self.customer = User.objects.create_user(
+            email="test@yetzo.com", phone="+919999999999", password="Password123!", role=self.cust_role
+        )
+        self.unverified_user = User.objects.create_user(
+            email="unverified@yetzo.com", phone="+919888888888", password="Password123!", role=self.pro_role
+        )
+        self.unverified_pro = ProfessionalProfile.objects.create(
+            user=self.unverified_user, kyc_status='APPLIED', is_online=True, current_status='ONLINE'
         )
         self.category = Category.objects.create(name="Cleaning", slug="cleaning")
         self.service = Service.objects.create(
-            category=self.category,
-            name="Deep Cleaning",
-            slug="deep-cleaning",
-            starting_price=1000,
-            estimated_duration_minutes=120
+            category=self.category, name="Deep Cleaning", slug="deep-cleaning", starting_price=1000, estimated_duration_minutes=120
         )
         self.address = Address.objects.create(
-            user=self.user,
-            house_flat="Flat 101",
-            street="123 Test St",
-            city="Testville",
-            state="Karnataka",
-            pincode="123456"
+            user=self.customer, house_flat="Flat 101", street="123 Test St", city="Testville", state="Karnataka", pincode="123456"
         )
+        self.client = APIClient()
 
-    def test_booking_status_race_condition(self):
-        """
-        Verify that multiple concurrent threads attempting to modify the same
-        booking status (e.g. two webhooks hitting simultaneously) do not result
-        in inconsistent states by leveraging select_for_update().
-        """
+    def test_customer_cannot_bypass_payment_to_completed(self):
         booking = Booking.objects.create(
             booking_reference="YZ-TEST-123",
-            customer=self.user,
+            customer=self.customer,
             service=self.service,
             address=self.address,
             status='PENDING_PAYMENT',
-            total_amount=100000
+            total_amount=1000,
+            start_otp='1111',
+            end_otp='2222',
         )
-        
-        # We will simulate two threads trying to update the booking status.
-        def worker_update_status(target_status):
-            try:
-                with transaction.atomic():
-                    # select_for_update locks the row until transaction completes
-                    b = Booking.objects.select_for_update().get(id=booking.id)
-                    # Simulate some processing delay
-                    time.sleep(0.5)
-                    b.status = target_status
-                    b.save()
-            except Exception as e:
-                pass
-                
-        # Thread 1 tries to mark it CONFIRMED
-        t1 = threading.Thread(target=worker_update_status, args=('CONFIRMED',))
-        # Thread 2 tries to mark it FAILED
-        t2 = threading.Thread(target=worker_update_status, args=('FAILED',))
-        
-        t1.start()
-        t2.start()
-        
-        t1.join()
-        t2.join()
-        
-        # Depending on which thread acquired the lock last, it will overwrite the previous one safely.
-        # Without select_for_update, Django might raise concurrent update exceptions or lose data.
+        self.client.force_authenticate(user=self.customer)
+        res = self.client.patch(f'/api/v1/bookings/{booking.id}/status/', {'new_status': 'COMPLETED'}, format='json')
+        self.assertIn(res.status_code, [status.HTTP_400_BAD_REQUEST, status.HTTP_403_FORBIDDEN])
         booking.refresh_from_db()
-        self.assertIn(booking.status, ['CONFIRMED', 'FAILED'])
+        self.assertEqual(booking.status, 'PENDING_PAYMENT')
+
+    def test_dispatch_never_assigns_unverified_professional(self):
+        booking = Booking.objects.create(
+            booking_reference="YZ-TEST-UNV",
+            customer=self.customer,
+            service=self.service,
+            address=self.address,
+            status='SEARCHING',
+            total_amount=1000,
+            is_instant=True,
+        )
+        assigned = dispatch_booking_to_professionals(str(booking.id))
+        self.assertFalse(assigned)
+        booking.refresh_from_db()
+        self.assertIsNone(booking.assigned_professional)
+        self.assertEqual(booking.status, 'SEARCHING')

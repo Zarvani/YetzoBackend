@@ -14,11 +14,15 @@ def check_fraud_threshold(sender, instance, created, **kwargs):
             status='OPEN'
         ).count()
         
-        # Suspend account if 3 or more flags
+        # Suspend non-staff account if 3 or more flags
         if open_flags_count >= 3:
             try:
-                user = User.objects.get(id=instance.user_id)
-                user.is_active = False
-                user.save()
+                user = User.objects.select_related('role').get(id=instance.user_id)
+                is_privileged = user.is_staff or user.is_superuser or (
+                    user.role and user.role.name in ('ADMIN', 'SUPER_ADMIN', 'OPERATIONS_MANAGER')
+                )
+                if not is_privileged:
+                    user.is_active = False
+                    user.save(update_fields=['is_active'])
             except User.DoesNotExist:
                 pass

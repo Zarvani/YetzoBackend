@@ -3,7 +3,7 @@ import sys
 import django
 import uuid
 
-sys.path.append(r'c:\Yetzo\YetzoBackend\django_core')
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings')
 django.setup()
 

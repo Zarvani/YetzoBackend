@@ -1,6 +1,7 @@
 import uuid
 import random
 import string
+from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
@@ -42,7 +43,7 @@ class TicketMessageListCreateView(generics.ListCreateAPIView):
 
     def perform_create(self, serializer):
         ticket_id = self.kwargs['ticket_id']
-        ticket = SupportTicket.objects.get(id=ticket_id, customer=self.request.user)
+        ticket = get_object_or_404(SupportTicket, id=ticket_id, customer=self.request.user)
         serializer.save(
             ticket=ticket,
             sender=self.request.user,

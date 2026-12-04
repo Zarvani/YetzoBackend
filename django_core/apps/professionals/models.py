@@ -88,7 +88,16 @@ class ProfessionalAvailability(models.Model):
     monday_end = models.TimeField(null=True, blank=True)
     tuesday_start = models.TimeField(null=True, blank=True)
     tuesday_end = models.TimeField(null=True, blank=True)
-    # ... extensible to other days
+    wednesday_start = models.TimeField(null=True, blank=True)
+    wednesday_end = models.TimeField(null=True, blank=True)
+    thursday_start = models.TimeField(null=True, blank=True)
+    thursday_end = models.TimeField(null=True, blank=True)
+    friday_start = models.TimeField(null=True, blank=True)
+    friday_end = models.TimeField(null=True, blank=True)
+    saturday_start = models.TimeField(null=True, blank=True)
+    saturday_end = models.TimeField(null=True, blank=True)
+    sunday_start = models.TimeField(null=True, blank=True)
+    sunday_end = models.TimeField(null=True, blank=True)
     
     service_radius_km = models.IntegerField(default=10)
     max_jobs_per_day = models.IntegerField(default=5)

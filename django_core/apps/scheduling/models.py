@@ -25,6 +25,43 @@ class ProfessionalTimeSlot(models.Model):
         db_table = 'professional_time_slots'
         unique_together = ('professional', 'date', 'start_time')
 
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        if self.end_time <= self.start_time:
+            raise ValidationError("end_time must be after start_time.")
+        overlap = ProfessionalTimeSlot.objects.filter(
+            professional=self.professional,
+            date=self.date,
+            start_time__lt=self.end_time,
+            end_time__gt=self.start_time,
+        ).exclude(pk=self.pk)
+        if overlap.exists():
+            raise ValidationError("Time slot overlaps an existing booking or block.")
+
+    @classmethod
+    def lock_slot(cls, professional, date, start_time, end_time, booking=None, slot_status='LOCKED_FOR_JOB'):
+        from django.db import transaction
+        from django.core.exceptions import ValidationError
+        if end_time <= start_time:
+            raise ValidationError("end_time must be after start_time.")
+        with transaction.atomic():
+            conflict = cls.objects.select_for_update().filter(
+                professional=professional,
+                date=date,
+                start_time__lt=end_time,
+                end_time__gt=start_time,
+            ).exists()
+            if conflict:
+                raise ValidationError("Selected professional is already booked for an overlapping time slot.")
+            return cls.objects.create(
+                professional=professional,
+                booking=booking,
+                date=date,
+                start_time=start_time,
+                end_time=end_time,
+                status=slot_status,
+            )
+
 class BookingSlot(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     service = models.ForeignKey(Service, on_delete=models.CASCADE)
