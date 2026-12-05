@@ -12,22 +12,31 @@ class AvailableSlotsView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
+        import uuid
+        from datetime import date as date_cls
         service_id = request.query_params.get('service_id')
-        date = request.query_params.get('date')
-        
-        if not service_id or not date:
+        date_str = request.query_params.get('date')
+
+        if not service_id or not date_str:
             return Response({"error": "service_id and date are required parameters"}, status=status.HTTP_400_BAD_REQUEST)
-            
-        # Logic to find available slots for a given service and date
-        # In production, this complex query checks ProfessionalAvailability
-        # vs Existing Bookings vs Travel Time
+
+        try:
+            uuid.UUID(str(service_id))
+        except (ValueError, TypeError):
+            return Response({"error": "Invalid service_id UUID"}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            parsed_date = date_cls.fromisoformat(str(date_str)[:10])
+        except ValueError:
+            return Response({"error": "Invalid date format (expected YYYY-MM-DD)"}, status=status.HTTP_400_BAD_REQUEST)
+
         slots = BookingSlot.objects.filter(
             service_id=service_id,
-            date=date,
+            date=parsed_date,
             status='OPEN',
             available_capacity__gt=0
         ).order_by('start_time')
-        
+
         return Response({
             "success": True,
             "data": BookingSlotSerializer(slots, many=True).data
@@ -51,12 +60,18 @@ class ReserveSlotView(APIView):
             return Response({"error": "Too many active slot reservations"}, status=status.HTTP_429_TOO_MANY_REQUESTS)
 
         with transaction.atomic():
+            import uuid
             try:
+                uuid.UUID(str(slot_id))
                 locked_slot = BookingSlot.objects.select_for_update().get(id=slot_id)
-            except (BookingSlot.DoesNotExist, ValueError):
+            except (BookingSlot.DoesNotExist, ValueError, TypeError):
                 return Response({"error": "Slot not found"}, status=status.HTTP_404_NOT_FOUND)
 
             if booking_id:
+                try:
+                    uuid.UUID(str(booking_id))
+                except (ValueError, TypeError):
+                    return Response({"error": "Invalid booking_id"}, status=status.HTTP_400_BAD_REQUEST)
                 from apps.bookings.models import Booking
                 if not Booking.objects.filter(id=booking_id, customer=request.user).exists():
                     return Response({"error": "Booking not found for user"}, status=status.HTTP_404_NOT_FOUND)

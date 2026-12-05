@@ -4,7 +4,8 @@ from .views import (
     ServicePricingRuleViewSet,
     AddonPricingViewSet,
     QuestionOptionPricingViewSet,
-    TaxRuleViewSet
+    TaxRuleViewSet,
+    CalculateOrderTotalsView,
 )
 
 router = DefaultRouter()
@@ -14,5 +15,6 @@ router.register(r'question-pricing', QuestionOptionPricingViewSet, basename='que
 router.register(r'tax-rules', TaxRuleViewSet, basename='tax-rules')
 
 urlpatterns = [
+    path('calculate/', CalculateOrderTotalsView.as_view(), name='pricing-calculate'),
     path('', include(router.urls)),
 ]

@@ -1,4 +1,5 @@
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from datetime import timedelta
 from rest_framework import viewsets, permissions, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -97,7 +98,11 @@ class CouponViewSet(viewsets.ModelViewSet):
         if not code:
             return Response({'error': 'Coupon code is required'}, status=status.HTTP_400_BAD_REQUEST)
 
-        subtotal = Decimal(str(request.data.get('subtotal', 0) or 0))
+        raw_subtotal = request.data.get('subtotal', 0) or 0
+        try:
+            subtotal = Decimal(str(raw_subtotal))
+        except (InvalidOperation, TypeError, ValueError):
+            return Response({'error': 'Invalid subtotal amount.'}, status=status.HTTP_400_BAD_REQUEST)
         try:
             coupon, discount = validate_and_calculate_coupon(
                 user=request.user,
@@ -117,6 +122,30 @@ class MembershipPlanViewSet(viewsets.ModelViewSet):
     queryset = MembershipPlan.objects.all()
     serializer_class = MembershipPlanSerializer
     permission_classes = [IsPlatformAdminOrReadOnly]
+
+    @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    def subscribe(self, request, pk=None):
+        plan = self.get_object()
+        if not plan.is_active:
+            return Response({'error': 'Membership plan is not active.'}, status=status.HTTP_400_BAD_REQUEST)
+        now = timezone.now()
+        end_at = now + timedelta(days=30 * max(1, int(plan.duration_months or 1)))
+        UserMembership.objects.filter(user=request.user, is_active=True).update(is_active=False)
+        sub = UserMembership.objects.create(
+            user=request.user,
+            plan=plan,
+            start_date=now,
+            end_date=end_at,
+            is_active=True,
+        )
+        return Response({'success': True, 'data': UserMembershipSerializer(sub).data}, status=status.HTTP_201_CREATED)
+
+    @action(detail=False, methods=['get'], permission_classes=[permissions.IsAuthenticated])
+    def my_subscription(self, request):
+        active = UserMembership.objects.select_related('plan').filter(
+            user=request.user, is_active=True, end_date__gte=timezone.now()
+        ).first()
+        return Response({'success': True, 'data': UserMembershipSerializer(active).data if active else None})
 
 
 class SystemSettingsView(APIView):

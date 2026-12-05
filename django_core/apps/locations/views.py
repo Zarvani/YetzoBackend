@@ -1,5 +1,8 @@
-from rest_framework import generics
+import uuid
+from django.db.models.deletion import ProtectedError
+from rest_framework import generics, status
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
 from apps.users.permissions import IsPlatformAdmin, IsPlatformAdminOrReadOnly
 from .models import Address, City, Zone, Area
 from .serializers import AddressSerializer, CitySerializer, ZoneSerializer, AreaSerializer
@@ -51,6 +54,10 @@ class ZoneListCreateView(generics.ListCreateAPIView):
         qs = Zone.objects.all().select_related('city').order_by('name')
         city_id = self.request.query_params.get('city_id')
         if city_id:
+            try:
+                uuid.UUID(str(city_id))
+            except (ValueError, TypeError):
+                return Zone.objects.none()
             qs = qs.filter(city_id=city_id)
         return qs
 
@@ -65,7 +72,18 @@ class AddressListCreateView(generics.ListCreateAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return Address.objects.filter(user=self.request.user).select_related('area')
+        return Address.objects.filter(user=self.request.user)
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        try:
+            self.perform_destroy(instance)
+        except ProtectedError:
+            return Response(
+                {"success": False, "error": "This address is used by an existing booking and cannot be deleted."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT).select_related('area')
 
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)
@@ -77,3 +95,14 @@ class AddressDetailView(generics.RetrieveUpdateDestroyAPIView):
 
     def get_queryset(self):
         return Address.objects.filter(user=self.request.user)
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        try:
+            self.perform_destroy(instance)
+        except ProtectedError:
+            return Response(
+                {"success": False, "error": "This address is used by an existing booking and cannot be deleted."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)

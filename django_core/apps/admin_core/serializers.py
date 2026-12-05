@@ -33,4 +33,4 @@ class FeatureFlagSerializer(serializers.ModelSerializer):
     class Meta:
         model = FeatureFlag
         fields = ('id', 'key', 'name', 'desc', 'benchmark', 'enabled', 'updated_at')
-        read_only_fields = ('id', 'key', 'updated_at')
+        read_only_fields = ('id', 'updated_at')

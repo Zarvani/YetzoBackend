@@ -12,14 +12,24 @@ def round_inr(value: Decimal) -> int:
 
 def resolve_service_unit_price(service, variant=None, city=None) -> Decimal:
     """Resolve authoritative unit price in INR from PricingRules / Variant / Service."""
-    if variant is not None and variant.price is not None:
-        return Decimal(variant.price)
+    if variant is not None:
+        if city is not None:
+            v_rule = ServicePricingRule.objects.filter(service=service, variant=variant, city=city, is_active=True).first()
+            if v_rule and v_rule.base_price is not None:
+                return Decimal(v_rule.base_price)
+        v_rule = ServicePricingRule.objects.filter(service=service, variant=variant, city__isnull=True, is_active=True).first()
+        if v_rule and v_rule.base_price is not None:
+            return Decimal(v_rule.base_price)
+
+    variant_price = getattr(variant, 'price', None) if variant is not None else None
+    if variant_price is not None:
+        return Decimal(variant_price)
 
     rule = None
     if city is not None:
-        rule = ServicePricingRule.objects.filter(service=service, city=city, is_active=True).first()
+        rule = ServicePricingRule.objects.filter(service=service, variant__isnull=True, city=city, is_active=True).first()
     if rule is None:
-        rule = ServicePricingRule.objects.filter(service=service, city__isnull=True, is_active=True).first()
+        rule = ServicePricingRule.objects.filter(service=service, variant__isnull=True, city__isnull=True, is_active=True).first()
     if rule is not None and rule.base_price is not None:
         return Decimal(rule.base_price)
 
@@ -35,13 +45,14 @@ def resolve_addon_price(addon, city=None) -> Decimal:
         return Decimal('0')
     rule = None
     if city is not None:
-        rule = AddonPricing.objects.filter(addon=addon, city=city, is_active=True).first()
+        rule = AddonPricing.objects.filter(addon=addon, city=city).first()
     if rule is None:
-        rule = AddonPricing.objects.filter(addon=addon, city__isnull=True, is_active=True).first()
+        rule = AddonPricing.objects.filter(addon=addon, city__isnull=True).first()
     if rule is not None and rule.price is not None:
         return Decimal(rule.price)
-    if addon.price is not None:
-        return Decimal(addon.price)
+    addon_price = getattr(addon, 'price', None)
+    if addon_price is not None:
+        return Decimal(addon_price)
     return Decimal('0')
 
 
@@ -99,13 +110,15 @@ def calculate_order_totals(user, items_subtotal: Decimal, item_count: int, coupo
     # 1. Multi-chore stacking bundle discount (10% when 2+ items stacked)
     chore_discount = (subtotal * Decimal('0.10')) if item_count >= 2 else Decimal('0')
 
-    # 2. Active Membership discount (10% on post-stack subtotal)
-    is_member = bool(
-        user is not None and UserMembership.objects.filter(
+    # 2. Active Membership discount (from MembershipPlan or 10% default)
+    active_membership = None
+    if user is not None:
+        active_membership = UserMembership.objects.select_related('plan').filter(
             user=user, is_active=True, end_date__gte=timezone.now()
-        ).exists()
-    )
-    membership_discount = ((subtotal - chore_discount) * Decimal('0.10')) if is_member else Decimal('0')
+        ).first()
+    is_member = bool(active_membership)
+    member_pct = Decimal(str(getattr(getattr(active_membership, 'plan', None), 'discount_percentage', 10) or 10))
+    membership_discount = ((subtotal - chore_discount) * (member_pct / Decimal('100'))) if is_member else Decimal('0')
 
     # 3. Optional Coupon discount
     coupon = None
@@ -119,17 +132,27 @@ def calculate_order_totals(user, items_subtotal: Decimal, item_count: int, coupo
     total_discount = chore_discount + membership_discount + coupon_discount
     discounted_subtotal = max(Decimal('0'), subtotal - total_discount)
 
-    # 4. Tax calculation via TaxRule (fallback 18% GST)
+    # 4. Tax calculation via TaxRule or SystemSetting (fallback 18% GST)
+    from apps.admin_core.models import SystemSetting
     tax_rule = TaxRule.objects.filter(is_active=True).first()
     if tax_rule:
         tax_rate = (Decimal(tax_rule.cgst_percent) + Decimal(tax_rule.sgst_percent)) / Decimal('100')
     else:
-        tax_rate = Decimal('0.18')
+        gst_setting = SystemSetting.objects.filter(key='gst_rate').first()
+        try:
+            tax_rate = (Decimal(str(gst_setting.value)) / Decimal('100')) if gst_setting else Decimal('0.18')
+        except Exception:
+            tax_rate = Decimal('0.18')
 
     taxes = discounted_subtotal * tax_rate
 
-    # 5. Platform fee (₹49, waived for active members or zero-subtotal carts)
-    platform_fee = 0 if is_member or subtotal == 0 else 49
+    # 5. Platform fee via SystemSetting (fallback ₹49, waived for active members or zero-subtotal carts)
+    fee_setting = SystemSetting.objects.filter(key='convenience_fee').first()
+    try:
+        configured_fee = int(Decimal(str(fee_setting.value))) if fee_setting else 49
+    except Exception:
+        configured_fee = 49
+    platform_fee = 0 if is_member or subtotal == 0 else configured_fee
 
     subtotal_int = round_inr(subtotal)
     discount_int = round_inr(total_discount)

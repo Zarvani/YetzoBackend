@@ -59,14 +59,15 @@ class AddressSerializer(serializers.ModelSerializer):
             data['house_flat'] = data.get('address_line_1', '')
         if 'address_line_2' in data and not data.get('street'):
             data['street'] = data.get('address_line_2', '')
-        if not data.get('street'):
-            data['street'] = data.get('house_flat', 'Main Street')
-        if not data.get('state'):
-            data['state'] = 'Delhi NCR'
-        if not data.get('city'):
-            data['city'] = 'New Delhi'
-        if not data.get('pincode'):
-            data['pincode'] = '110001'
+        if not getattr(self, 'partial', False):
+            if not data.get('street'):
+                data['street'] = data.get('house_flat', 'Main Street')
+            if not data.get('state'):
+                data['state'] = 'Delhi NCR'
+            if not data.get('city'):
+                data['city'] = 'New Delhi'
+            if not data.get('pincode'):
+                data['pincode'] = '110001'
 
         lat = data.get('latitude')
         lng = data.get('longitude')

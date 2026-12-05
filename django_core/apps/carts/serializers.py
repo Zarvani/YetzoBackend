@@ -11,7 +11,7 @@ class CartItemSerializer(serializers.ModelSerializer):
     class Meta:
         model = CartItem
         fields = '__all__'
-        read_only_fields = ('cart', 'unit_price', 'total_price', 'created_at')
+        read_only_fields = ('cart', 'unit_price', 'total_price')
 
 
 class CartSerializer(serializers.ModelSerializer):

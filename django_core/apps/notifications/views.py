@@ -57,9 +57,15 @@ class InternalSendNotificationView(APIView):
         if not user_id or not title or not body:
             return Response({"error": "user_id, title, and body are required"}, status=status.HTTP_400_BAD_REQUEST)
         
+        import uuid
+        try:
+            uuid.UUID(str(user_id))
+        except (ValueError, TypeError):
+            return Response({"error": "Invalid user_id UUID"}, status=status.HTTP_400_BAD_REQUEST)
+
         from django.contrib.auth import get_user_model
         User = get_user_model()
-        
+
         try:
             user = User.objects.get(id=user_id)
         except User.DoesNotExist:

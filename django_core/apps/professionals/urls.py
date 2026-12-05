@@ -9,6 +9,7 @@ from .views import (
 urlpatterns = [
     path('me/', ProfessionalProfileView.as_view(), name='professional-me'),
     path('me/status/', ProfessionalStatusToggleView.as_view(), name='professional-status'),
+    path('me/toggle-status/', ProfessionalStatusToggleView.as_view(), name='professional-toggle-status'),
     path('me/location/', ProfessionalLocationUpdateView.as_view(), name='professional-location'),
     path('jobs/pending/', ProfessionalPendingJobsView.as_view(), name='professional-jobs-pending'),
     path('jobs/active/', ProfessionalActiveJobsView.as_view(), name='professional-jobs-active'),

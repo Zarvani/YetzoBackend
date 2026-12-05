@@ -49,6 +49,11 @@ class CartViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         return Cart.objects.filter(user=self.request.user).prefetch_related('items', 'items__service', 'items__variant')
 
+    def create(self, request, *args, **kwargs):
+        cart, _ = Cart.objects.get_or_create(user=request.user)
+        recalculate_cart(cart)
+        return Response(self.get_serializer(cart).data, status=status.HTTP_200_OK)
+
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)
 
@@ -65,14 +70,26 @@ class CartViewSet(viewsets.ModelViewSet):
         Creates a PENDING_PAYMENT Booking from the active Cart items.
         Payment capture via Razorpay webhook transitions the booking to CONFIRMED/SEARCHING.
         """
+        import uuid as uuid_lib
+        from datetime import date as date_cls, time as time_cls
+        from apps.locations.models import City
+
         address_id = request.data.get('address_id')
         if not address_id:
             return Response({"success": False, "error": "address_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            uuid_lib.UUID(str(address_id))
+        except (ValueError, TypeError):
+            return Response({"success": False, "error": "Invalid address_id format."}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             address = Address.objects.get(id=address_id, user=request.user)
         except Address.DoesNotExist:
             return Response({"success": False, "error": "Address not found or unauthorized."}, status=status.HTTP_404_NOT_FOUND)
+
+        city_obj = City.objects.filter(name__iexact=address.city).first() if address.city else None
+        if not city_obj and getattr(address, 'area', None) and getattr(address.area, 'zone', None):
+            city_obj = address.area.zone.city
 
         with transaction.atomic():
             cart, _ = Cart.objects.select_for_update().get_or_create(user=request.user)
@@ -82,7 +99,7 @@ class CartViewSet(viewsets.ModelViewSet):
 
             # Recompute item unit prices authoritatively before creating booking
             for item in items:
-                unit_price = round_inr(resolve_service_unit_price(item.service, variant=item.variant))
+                unit_price = round_inr(resolve_service_unit_price(item.service, variant=item.variant, city=city_obj))
                 total_price = unit_price * max(1, item.quantity)
                 if item.unit_price != unit_price or item.total_price != total_price:
                     item.unit_price = unit_price
@@ -103,6 +120,7 @@ class CartViewSet(viewsets.ModelViewSet):
                     item_count=len(items),
                     coupon_code=coupon_code,
                     service=first_service,
+                    city=city_obj,
                 )
             except ValueError as e:
                 return Response({"success": False, "error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
@@ -113,6 +131,29 @@ class CartViewSet(viewsets.ModelViewSet):
                 now_local = timezone.localtime()
                 scheduled_date = now_local.date()
                 scheduled_time = now_local.time()
+            else:
+                if scheduled_date and isinstance(scheduled_date, str):
+                    try:
+                        scheduled_date = date_cls.fromisoformat(scheduled_date[:10])
+                    except ValueError:
+                        return Response({"success": False, "error": "Invalid scheduled_date (expected YYYY-MM-DD)."}, status=status.HTTP_400_BAD_REQUEST)
+                if scheduled_time and isinstance(scheduled_time, str):
+                    try:
+                        time_part = scheduled_time.split('T')[-1].split('.')[0].rstrip('Z')
+                        scheduled_time = time_cls.fromisoformat(time_part)
+                    except ValueError:
+                        return Response({"success": False, "error": "Invalid scheduled_time (expected HH:MM:SS)."}, status=status.HTTP_400_BAD_REQUEST)
+
+            cart_service_snapshots = [
+                {
+                    'service_id': str(it.service_id),
+                    'service_name': it.service.name,
+                    'variant_id': str(it.variant_id) if it.variant_id else None,
+                    'quantity': it.quantity,
+                    'total_price': it.total_price,
+                }
+                for it in items
+            ]
 
             booking = Booking.objects.create(
                 booking_reference=generate_booking_reference(),
@@ -130,6 +171,7 @@ class CartViewSet(viewsets.ModelViewSet):
                 taxes=totals['taxes'],
                 platform_fee=totals['platform_fee'],
                 total_amount=totals['total_amount'],
+                metadata={'cart_items': cart_service_snapshots},
                 status='PENDING_PAYMENT',
             )
 
@@ -143,7 +185,12 @@ class CartViewSet(viewsets.ModelViewSet):
 
             if totals.get('coupon'):
                 from apps.admin_core.models import CouponUsage
-                CouponUsage.objects.create(coupon=totals['coupon'], user=request.user, booking=booking)
+                CouponUsage.objects.create(
+                    coupon=totals['coupon'],
+                    user=request.user,
+                    booking_reference=booking.booking_reference,
+                    discount_applied=totals.get('coupon_discount', totals.get('discount', 0)),
+                )
 
             BookingStatusHistory.objects.create(
                 booking=booking,

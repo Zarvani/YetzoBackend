@@ -17,26 +17,35 @@ class ReportSafetyIncidentView(APIView):
         booking_id = data.get('booking_id')
         incident_type = data.get('incident_type')
         description = data.get('description')
-        
+        severity = str(data.get('severity') or 'HIGH').upper().strip()
+        if severity not in ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL'):
+            severity = 'HIGH'
+
         if not incident_type or not description:
             return Response({"error": "Type and description are required"}, status=status.HTTP_400_BAD_REQUEST)
-            
+
+        if booking_id:
+            try:
+                uuid.UUID(str(booking_id))
+            except (ValueError, TypeError):
+                return Response({"error": "Invalid booking_id UUID"}, status=status.HTTP_400_BAD_REQUEST)
+
         incident = SafetyIncident.objects.create(
             incident_number=f"INC-{uuid.uuid4().hex[:8].upper()}",
-            booking_id=booking_id,
+            booking_id=booking_id or None,
             incident_type=incident_type,
             description=description,
-            severity='HIGH', # Default for manual reports
+            severity=severity,
             reported_by=request.user.id
         )
-        
+
         # Dispatch in-app safety escalation alerts to active Ops & Admin staff
         from apps.notifications.models import Notification
         User = get_user_model()
         staff_ids = list(
             User.objects.filter(
                 is_active=True,
-                role__name__in=['ADMIN', 'SUPER_ADMIN', 'OPS', 'DISPATCHER', 'SUPPORT'],
+                role__name__in=['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_MANAGER', 'DISPATCHER', 'CUSTOMER_SUPPORT', 'OPS', 'SUPPORT'],
             ).values_list('id', flat=True)
         )
         if staff_ids:
@@ -63,6 +72,11 @@ class FraudCheckWebhookView(APIView):
 
         if not user_id or not reason:
             return Response({"error": "user_id and reason are required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            uuid.UUID(str(user_id))
+        except (ValueError, TypeError):
+            return Response({"error": "Invalid user_id UUID"}, status=status.HTTP_400_BAD_REQUEST)
 
         User = get_user_model()
         target_user = get_object_or_404(User, id=user_id)

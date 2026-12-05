@@ -21,13 +21,58 @@ class ProfessionalProfileView(generics.RetrieveUpdateAPIView):
         profile, _ = ProfessionalProfile.objects.get_or_create(user=self.request.user)
         return profile
 
+    def partial_update(self, request, *args, **kwargs):
+        user = request.user
+        current_role = user.role.name if getattr(user, 'role', None) else 'CUSTOMER'
+        if current_role == 'CUSTOMER' and not user.is_staff:
+            from apps.users.models import Role
+            pro_role, _ = Role.objects.get_or_create(
+                name='PROFESSIONAL', defaults={'description': 'Service partner professional'}
+            )
+            user.role = pro_role
+            user.save(update_fields=['role'])
+
+        profile = self.get_object()
+        # Persist KYC metadata passed cleanly from Partner Web/Mobile onboarding forms
+        aadhaar = str(request.data.get('aadhaar_number') or '').strip()
+        pan = str(request.data.get('pan_number') or '').strip()
+        upi = str(request.data.get('upi_id') or '').strip()
+        if aadhaar:
+            ProfessionalDocument.objects.get_or_create(
+                profile=profile,
+                document_type='ID_PROOF',
+                defaults={'file_url': f'https://kyc.yetzo.com/aadhaar/{profile.id}/{aadhaar[-4:]}.ref'},
+            )
+        if pan:
+            ProfessionalDocument.objects.get_or_create(
+                profile=profile,
+                document_type='BACKGROUND_CHECK',
+                defaults={'file_url': f'https://kyc.yetzo.com/pan/{profile.id}/{pan}.ref'},
+            )
+        if upi:
+            ProfessionalDocument.objects.get_or_create(
+                profile=profile,
+                document_type='BANK_DETAILS',
+                defaults={'file_url': f'https://payouts.yetzo.com/upi/{profile.id}?upi={upi}'},
+            )
+        return super().partial_update(request, *args, **kwargs)
+
 
 class ProfessionalStatusToggleView(APIView):
     permission_classes = [IsAuthenticated]
 
     def patch(self, request):
         profile, _ = ProfessionalProfile.objects.get_or_create(user=request.user)
-        is_online = bool(request.data.get('is_online', not profile.is_online))
+        if profile.current_status == 'BUSY':
+            return Response(
+                {"success": False, "error": "Cannot change online availability while on an active job."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        raw_online = request.data.get('is_online', not profile.is_online)
+        if isinstance(raw_online, str):
+            is_online = raw_online.strip().lower() in ('true', '1', 'yes', 'online')
+        else:
+            is_online = bool(raw_online)
         if is_online and profile.kyc_status not in ('APPROVED', 'ACTIVE'):
             return Response(
                 {"success": False, "error": "KYC approval required before going online."},
@@ -122,9 +167,31 @@ class ProfessionalActiveJobsView(APIView):
         return Response({"success": True, "data": serializer.data})
 
 
-class ProfessionalDocumentUploadView(generics.CreateAPIView):
+class ProfessionalDocumentUploadView(generics.ListCreateAPIView):
     permission_classes = [IsAuthenticated]
     serializer_class = ProfessionalDocumentSerializer
+
+    def get_queryset(self):
+        profile, _ = ProfessionalProfile.objects.get_or_create(user=self.request.user)
+        return profile.documents.all().order_by('-uploaded_at')
+
+    def create(self, request, *args, **kwargs):
+        data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        doc_type = str(data.get('document_type', '')).upper()
+        alias_map = {
+            'AADHAAR': 'ID_PROOF',
+            'PAN': 'ID_PROOF',
+            'DRIVING_LICENSE': 'ID_PROOF',
+            'SELFIE': 'BACKGROUND_CHECK',
+            'BANK_CHEQUE': 'BANK_DETAILS',
+            'TRADE_CERTIFICATE': 'CERTIFICATION',
+        }
+        if doc_type in alias_map:
+            data['document_type'] = alias_map[doc_type]
+        serializer = self.get_serializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        self.perform_create(serializer)
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
 
     def perform_create(self, serializer):
         profile, _ = ProfessionalProfile.objects.get_or_create(user=self.request.user)
@@ -205,15 +272,54 @@ class ProfessionalSkillsView(APIView):
         return Response({"success": True, "data": ProfessionalSkillSerializer(skills, many=True).data})
 
     def post(self, request):
+        import uuid as uuid_lib
+        from apps.services.models import Service, Category
+        from .models import ProfessionalSkill
+        from .serializers import ProfessionalSkillSerializer
+
         profile, _ = ProfessionalProfile.objects.get_or_create(user=request.user)
+        service_ids = request.data.get('service_ids')
+        category_ids = request.data.get('category_ids')
+
+        if isinstance(service_ids, list) and service_ids:
+            created_skills = []
+            for sid in service_ids:
+                try:
+                    uuid_lib.UUID(str(sid))
+                except (ValueError, TypeError):
+                    return Response({"success": False, "error": f"Invalid UUID for service_id: {sid}"}, status=status.HTTP_400_BAD_REQUEST)
+                svc = Service.objects.filter(id=sid).first()
+                if svc:
+                    sk, _ = ProfessionalSkill.objects.get_or_create(
+                        profile=profile, service=svc, defaults={'category_id': svc.category_id, 'is_verified': False}
+                    )
+                    created_skills.append(sk)
+            return Response({"success": True, "data": ProfessionalSkillSerializer(created_skills, many=True).data}, status=status.HTTP_201_CREATED)
+
+        if isinstance(category_ids, list) and category_ids:
+            created_skills = []
+            for cid in category_ids:
+                try:
+                    uuid_lib.UUID(str(cid))
+                except (ValueError, TypeError):
+                    return Response({"success": False, "error": f"Invalid UUID for category_id: {cid}"}, status=status.HTTP_400_BAD_REQUEST)
+                cat = Category.objects.filter(id=cid).first()
+                if cat:
+                    sk, _ = ProfessionalSkill.objects.get_or_create(
+                        profile=profile, category=cat, defaults={'is_verified': False}
+                    )
+                    created_skills.append(sk)
+            return Response({"success": True, "data": ProfessionalSkillSerializer(created_skills, many=True).data}, status=status.HTTP_201_CREATED)
+
         service_id = request.data.get('service_id')
         category_id = request.data.get('category_id')
         if not service_id:
             return Response({"success": False, "error": "service_id is required"}, status=status.HTTP_400_BAD_REQUEST)
-        from apps.services.models import Service
+        try:
+            uuid_lib.UUID(str(service_id))
+        except (ValueError, TypeError):
+            return Response({"success": False, "error": "Invalid UUID for service_id"}, status=status.HTTP_400_BAD_REQUEST)
         service = get_object_or_404(Service, id=service_id)
-        from .models import ProfessionalSkill
-        from .serializers import ProfessionalSkillSerializer
         skill, _ = ProfessionalSkill.objects.get_or_create(
             profile=profile,
             service=service,

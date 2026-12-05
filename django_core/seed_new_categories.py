@@ -197,9 +197,9 @@ NEW_CATEGORIES_DATA = [
                 "slug": "inter-city-relocation",
                 "services": [
                     {
-                        "name": "Outstation Relocation with Transit Insurance",
-                        "slug": "outstation-relocation-transit-insurance",
-                        "desc": "Inter-city container movement with customized 5-layer export packaging, real-time GPS tracking, and comprehensive transit insurance coverage.",
+                        "name": "Outstation Relocation & Inter-City Moving",
+                        "slug": "outstation-relocation",
+                        "desc": "Inter-city container movement with customized 5-layer export packaging, real-time GPS tracking, and sealed shock-protected transport.",
                         "starting_price": 8999,
                         "duration": 480,
                         "variants": ["1 BHK Inter-City", "2 BHK Inter-City", "3 BHK Inter-City"],

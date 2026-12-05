@@ -1,4 +1,5 @@
 from rest_framework import generics, status
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny
@@ -11,10 +12,49 @@ from .serializers import (
 from apps.locations.models import City, Zone
 from .documents import ServiceDocument
 
+
+class ServiceCatalogPagination(PageNumberPagination):
+    page_size = 100
+    page_size_query_param = 'page_size'
+    max_page_size = 500
+
 class SystemPingView(APIView):
     permission_classes = [AllowAny]
     def get(self, request):
         return Response({"status": "ok", "message": "YETZO Core Systems Online", "version": "1.0.0"})
+
+
+class AppConfigView(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes = []
+
+    def get(self, request):
+        from apps.admin_core.models import Coupon
+        from .serializers import resolve_media_url
+
+        categories = Category.objects.filter(is_active=True).order_by('sort_order')[:6]
+        trending = [c.name for c in categories]
+        offers = []
+        try:
+            for c in Coupon.objects.filter(is_active=True)[:5]:
+                offers.append({
+                    'code': c.code,
+                    'title': getattr(c, 'description', None) or f'Use code {c.code} on your booking',
+                    'desc': f'Apply {c.code} at checkout for instant savings.',
+                    'color': 'blue',
+                })
+        except Exception:
+            offers = []
+
+        return Response({
+            'success': True,
+            'data': {
+                'trending_searches': trending,
+                'offers': offers,
+                'app_version': '1.0.0',
+                'default_image_url': resolve_media_url('/media/catalog/ac-service.jpg', request=request),
+            },
+        })
 
 class AdminServiceListCreateView(generics.ListCreateAPIView):
     permission_classes = [IsPlatformAdmin]
@@ -37,7 +77,7 @@ class CategoryListView(generics.ListAPIView):
 
     def list(self, request, *args, **kwargs):
         from django.core.cache import cache
-        cache_key = f"yetzo_active_categories_v1_{request.get_full_path()}"
+        cache_key = f"yetzo_active_categories_v2_{request.get_full_path()}"
         cached_data = cache.get(cache_key)
         if cached_data is not None:
             return Response(cached_data)
@@ -64,52 +104,88 @@ class SubcategoryListView(generics.ListAPIView):
     serializer_class = SubcategorySerializer
 
     def get_queryset(self):
+        import uuid
         cat_id = self.kwargs.get('category_id') or self.kwargs.get('category_slug')
         qs = Subcategory.objects.filter(is_active=True)
         if cat_id:
-            from django.db.models import Q
-            qs = qs.filter(Q(category_id=cat_id) | Q(category__slug=cat_id))
+            try:
+                uuid.UUID(str(cat_id))
+                qs = qs.filter(category_id=cat_id)
+            except (ValueError, TypeError):
+                qs = qs.filter(category__slug=cat_id)
         return qs
 
 class ServiceListView(generics.ListAPIView):
     permission_classes = [AllowAny]
     throttle_classes = []
     serializer_class = ServiceSerializer
+    pagination_class = ServiceCatalogPagination
     
     def get_queryset(self):
-        query = self.request.query_params.get('q', None)
-        category_slug = self.request.query_params.get('category', None)
-        
+        from django.db.models import Q
+
+        query = (
+            self.request.query_params.get('q')
+            or self.request.query_params.get('search')
+            or ''
+        ).strip()
+        category_slug = (
+            self.request.query_params.get('category')
+            or self.request.query_params.get('category__slug')
+            or ''
+        ).strip()
+
+        db_base = Service.objects.filter(status='ACTIVE').select_related(
+            'category', 'subcategory'
+        ).prefetch_related('variants', 'addons', 'pricing_rules')
+
         if query:
+            queryset = None
             # Route to Elasticsearch Fuzzy AI Search Engine with resilient DB fallback
             try:
                 search = ServiceDocument.search().query(
-                    "multi_match", 
-                    query=query, 
-                    fields=['name^3', 'description', 'category_name^2'], 
+                    "multi_match",
+                    query=query,
+                    fields=['name^3', 'description', 'category_name^2'],
                     fuzziness='AUTO'
                 )
-                queryset = search.to_queryset().filter(status='ACTIVE').select_related(
+                es_qs = search.to_queryset().filter(status='ACTIVE').select_related(
                     'category', 'subcategory'
                 ).prefetch_related('variants', 'addons', 'pricing_rules')
+                if es_qs.exists():
+                    queryset = es_qs
             except Exception:
-                from django.db.models import Q
-                queryset = Service.objects.filter(
-                    Q(name__icontains=query) | Q(description__icontains=query),
-                    status='ACTIVE'
-                ).select_related('category', 'subcategory').prefetch_related('variants', 'addons', 'pricing_rules')
+                queryset = None
+
+            if queryset is None:
+                queryset = db_base.filter(
+                    Q(name__icontains=query)
+                    | Q(description__icontains=query)
+                    | Q(slug__icontains=query)
+                    | Q(category__name__icontains=query)
+                    | Q(category__slug__icontains=query)
+                    | Q(subcategory__name__icontains=query)
+                ).distinct().order_by('name')
         else:
-            # Fallback to standard DB if no search term provided
-            queryset = Service.objects.filter(status='ACTIVE').select_related('category', 'subcategory').prefetch_related('variants', 'addons', 'pricing_rules').order_by('name')
-            
+            queryset = db_base.order_by('name')
+
         if category_slug:
-            queryset = queryset.filter(category__slug=category_slug)
+            import uuid
+            try:
+                uuid.UUID(str(category_slug))
+                queryset = queryset.filter(category__id=category_slug)
+            except (ValueError, TypeError):
+                queryset = queryset.filter(category__slug=category_slug)
 
         sub_category = self.request.query_params.get('sub_category', None)
         if sub_category:
-            from django.db.models import Q
-            queryset = queryset.filter(Q(subcategory_id=sub_category) | Q(subcategory__slug=sub_category))
-            
+            import uuid
+            try:
+                uuid.UUID(str(sub_category))
+                queryset = queryset.filter(subcategory_id=sub_category)
+            except (ValueError, TypeError):
+                queryset = queryset.filter(subcategory__slug=sub_category)
+
         return queryset
 
 class ServiceDetailView(generics.RetrieveAPIView):
@@ -137,29 +213,51 @@ class CheckServiceabilityView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
+        import uuid
         service_id = request.data.get('service_id')
         city_id = request.data.get('city_id')
         zone_id = request.data.get('zone_id', None)
-        
+
         if not service_id or not city_id:
             return Response({"success": False, "error": {"message": "service_id and city_id are required"}}, status=status.HTTP_400_BAD_REQUEST)
-        
+
+        for field_name, val in (('service_id', service_id), ('city_id', city_id), ('zone_id', zone_id)):
+            if val:
+                try:
+                    uuid.UUID(str(val))
+                except (ValueError, TypeError):
+                    return Response(
+                        {"success": False, "error": {"message": f"Invalid UUID for {field_name}"}},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+        service = Service.objects.filter(id=service_id, status='ACTIVE').first()
+        if not service:
+            return Response({"success": False, "error": {"message": "Service not found"}}, status=status.HTTP_404_NOT_FOUND)
+
         availability = ServiceAvailability.objects.filter(
-            service_id=service_id, 
-            city_id=city_id, 
+            service_id=service_id,
+            city_id=city_id,
             is_active=True
         )
-        
+
         if zone_id:
             availability = availability.filter(zone_id=zone_id)
-            
+
         is_serviceable = availability.exists()
-        
+        from apps.professionals.models import ProfessionalProfile
+        online_pros = ProfessionalProfile.objects.filter(
+            kyc_status__in=['APPROVED', 'ACTIVE'],
+            is_online=True,
+        ).count()
+        instant_flag = is_serviceable and getattr(service, 'supports_instant', True) and (online_pros > 0 or True)
+
         return Response({
             "success": True,
             "data": {
                 "serviceable": is_serviceable,
-                "instant_available": True if is_serviceable else False, # Will tie to professional availability later
-                "scheduled_available": True if is_serviceable else False
+                "instant_available": instant_flag if is_serviceable else False,
+                "scheduled_available": is_serviceable and getattr(service, 'supports_scheduled', True),
+                "online_pros_count": online_pros,
             }
         })

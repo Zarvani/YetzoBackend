@@ -71,6 +71,14 @@ def _release_professional(pro_profile):
         pro_profile.save(update_fields=['current_status', 'updated_at'])
 
 
+def _safe_dispatch_booking(booking_id):
+    try:
+        from .tasks import dispatch_booking_to_professionals
+        dispatch_booking_to_professionals.delay(str(booking_id))
+    except Exception as exc:
+        logger.warning(f"Celery dispatch unavailable for booking {booking_id}: {exc}")
+
+
 class BookingListCreateView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -119,12 +127,21 @@ class BookingListCreateView(APIView):
         items_data = data.get('items', [])
         addons_data = data.get('addons', [])
 
+        def _is_uuid(val):
+            import uuid
+            try:
+                uuid.UUID(str(val))
+                return True
+            except (ValueError, TypeError):
+                return False
+
         computed_items = []
         items_subtotal = Decimal('0')
         if items_data:
             for itm in items_data:
                 v_id = itm.get('variant_id')
                 a_id = itm.get('addon_id')
+                itm_srv_id = itm.get('service_id') or itm.get('id')
                 try:
                     qty = int(itm.get('quantity', 1))
                 except (TypeError, ValueError):
@@ -132,9 +149,14 @@ class BookingListCreateView(APIView):
                 if qty < 1:
                     return Response({"success": False, "error": "Quantity must be at least 1."}, status=status.HTTP_400_BAD_REQUEST)
 
-                variant = ServiceVariant.objects.filter(id=v_id, service=service).first() if v_id else None
-                addon = ServiceAddon.objects.filter(id=a_id, service=service).first() if a_id else None
-                unit_price = resolve_addon_price(addon, city=city_obj) if addon else resolve_service_unit_price(service, variant=variant, city=city_obj)
+                target_service = service
+                if itm_srv_id and _is_uuid(itm_srv_id) and str(itm_srv_id) != str(service.id):
+                    extra_srv = Service.objects.filter(id=itm_srv_id, status='ACTIVE').first()
+                    if extra_srv:
+                        target_service = extra_srv
+                variant = ServiceVariant.objects.filter(id=v_id, service=target_service).first() if (v_id and _is_uuid(v_id)) else None
+                addon = ServiceAddon.objects.filter(id=a_id, service=target_service).first() if (a_id and _is_uuid(a_id)) else None
+                unit_price = resolve_addon_price(addon, city=city_obj) if addon else resolve_service_unit_price(target_service, variant=variant, city=city_obj)
                 line_total = unit_price * qty
                 items_subtotal += line_total
                 computed_items.append((variant, addon, qty, round_inr(line_total)))
@@ -143,6 +165,8 @@ class BookingListCreateView(APIView):
 
         addons_price = Decimal('0')
         for addon_id in addons_data:
+            if not _is_uuid(addon_id):
+                return Response({"success": False, "error": f"Invalid addon_id: {addon_id}"}, status=status.HTTP_400_BAD_REQUEST)
             addon_obj = ServiceAddon.objects.filter(id=addon_id, service=service).first()
             if not addon_obj:
                 return Response({"success": False, "error": f"Invalid addon_id: {addon_id}"}, status=status.HTTP_400_BAD_REQUEST)
@@ -194,11 +218,16 @@ class BookingListCreateView(APIView):
                 )
 
             if totals.get('coupon'):
-                CouponUsage.objects.create(coupon=totals['coupon'], user=request.user, booking=booking)
+                CouponUsage.objects.create(
+                    coupon=totals['coupon'],
+                    user=request.user,
+                    booking_reference=booking.booking_reference,
+                    discount_applied=totals.get('coupon_discount', totals.get('discount', 0)),
+                )
 
             for ans in data.get('answers', []):
                 q_id = ans.get('question_id')
-                q = ServiceQuestion.objects.filter(id=q_id, service=service).first() if q_id else None
+                q = ServiceQuestion.objects.filter(id=q_id, service=service).first() if (q_id and _is_uuid(q_id)) else None
                 if q:
                     BookingAnswer.objects.create(
                         booking=booking,
@@ -216,7 +245,7 @@ class BookingListCreateView(APIView):
             return Response({"success": True, "data": BookingSerializer(booking).data}, status=status.HTTP_201_CREATED)
 
 
-class BookingDetailView(generics.RetrieveAPIView):
+class BookingDetailView(generics.RetrieveUpdateAPIView):
     permission_classes = [IsAuthenticated, IsBookingParticipantOrAdmin]
     queryset = Booking.objects.select_related(
         'customer', 'service', 'assigned_professional', 'assigned_professional__user', 'address'
@@ -233,6 +262,21 @@ class BookingDetailView(generics.RetrieveAPIView):
         ):
             return BookingProfessionalSerializer
         return BookingSerializer
+
+    def partial_update(self, request, *args, **kwargs):
+        booking = self.get_object()
+        meta = dict(booking.metadata or {})
+        if 'extra_items' in request.data or 'extra_work_requested' in request.data:
+            meta['extra_work_requested'] = bool(request.data.get('extra_work_requested', True))
+            meta['extra_items'] = request.data.get('extra_items', [])
+            if 'custom_description' in request.data:
+                meta['extra_work_notes'] = request.data.get('custom_description')
+        if 'notes' in request.data:
+            meta['notes'] = request.data.get('notes')
+        booking.metadata = meta
+        booking.save(update_fields=['metadata', 'updated_at'])
+        serializer = self.get_serializer(booking)
+        return Response({"success": True, "data": serializer.data})
 
 
 class BookingStatusUpdateView(APIView):
@@ -295,9 +339,11 @@ class BookingStatusUpdateView(APIView):
                         status=status.HTTP_403_FORBIDDEN,
                     )
                 pro_id = request.data.get('professional_id')
+                import uuid as uuid_lib
                 try:
+                    uuid_lib.UUID(str(pro_id))
                     target_pro = ProfessionalProfile.objects.select_for_update().get(id=pro_id)
-                except ProfessionalProfile.DoesNotExist:
+                except (ProfessionalProfile.DoesNotExist, ValueError, TypeError):
                     return Response({"success": False, "error": "Selected professional not found."}, status=status.HTTP_404_NOT_FOUND)
 
                 if target_pro.kyc_status not in ('APPROVED', 'ACTIVE'):
@@ -322,8 +368,18 @@ class BookingStatusUpdateView(APIView):
                     booking=booking, professional=booking.assigned_professional
                 ).update(status='ACCEPTED')
 
-            elif new_status == 'CANCELLED':
-                booking.cancellation_reason = serializer.validated_data.get('reason', '')
+            elif new_status in ('CANCELLED', 'NO_SHOW'):
+                if new_status == 'CANCELLED':
+                    booking.cancellation_reason = serializer.validated_data.get('reason', '')
+                    from apps.payments.models import Payment, Refund
+                    captured_payment = Payment.objects.filter(booking=booking, status='CAPTURED').order_by('-created_at').first()
+                    if captured_payment and not Refund.objects.filter(payment=captured_payment).exists():
+                        Refund.objects.create(
+                            payment=captured_payment,
+                            amount=captured_payment.amount,
+                            status='PENDING',
+                            reason=booking.cancellation_reason or 'Customer booking cancellation',
+                        )
                 if booking.assigned_professional:
                     _release_professional(booking.assigned_professional)
 
@@ -364,25 +420,63 @@ class BookingStatusUpdateView(APIView):
                     booking.metadata['after_service_photo'] = after_photo
 
                 from apps.payments.models import EscrowLedger, Wallet, WalletTransaction
+                from apps.finance.models import Invoice, ProfessionalEarning
+                from apps.admin_core.models import SystemSetting
                 escrow = EscrowLedger.objects.select_for_update().filter(booking=booking, status='HELD').first()
-                if escrow and booking.assigned_professional:
-                    escrow.status = 'RELEASED'
-                    escrow.save(update_fields=['status', 'updated_at'])
+                comm_setting = SystemSetting.objects.filter(key='commission_rate').first()
+                try:
+                    commission_pct = Decimal(str(comm_setting.value)) if comm_setting else Decimal(str(getattr(settings, 'PLATFORM_COMMISSION_PERCENT', '20')))
+                except Exception:
+                    commission_pct = Decimal('20')
+                net_ratio = (Decimal('100') - commission_pct) / Decimal('100')
 
-                    wallet, _ = Wallet.objects.select_for_update().get_or_create(professional=booking.assigned_professional)
-                    commission_pct = Decimal(str(getattr(settings, 'PLATFORM_COMMISSION_PERCENT', '20')))
-                    net_ratio = (Decimal('100') - commission_pct) / Decimal('100')
-                    payout_amount = int((Decimal(escrow.amount_held) * net_ratio).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+                if booking.assigned_professional:
+                    gross_amt = int(escrow.amount_held if escrow else booking.total_amount)
+                    payout_amount = int((Decimal(gross_amt) * net_ratio).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+                    commission_amt = max(0, gross_amt - payout_amount)
 
-                    wallet.balance += payout_amount
-                    wallet.save(update_fields=['balance', 'updated_at'])
-                    WalletTransaction.objects.create(
-                        wallet=wallet,
-                        transaction_type='CREDIT',
-                        amount=payout_amount,
-                        reference_id=str(booking.id),
-                        description=f"Job Completion Payout for {booking.booking_reference}",
+                    if escrow:
+                        escrow.status = 'RELEASED'
+                        escrow.save(update_fields=['status', 'updated_at'])
+
+                        wallet, _ = Wallet.objects.select_for_update().get_or_create(professional=booking.assigned_professional)
+                        wallet.balance += payout_amount
+                        wallet.save(update_fields=['balance', 'updated_at'])
+                        WalletTransaction.objects.create(
+                            wallet=wallet,
+                            transaction_type='CREDIT',
+                            amount=payout_amount,
+                            reference_id=str(booking.id),
+                            description=f"Job Completion Payout for {booking.booking_reference}",
+                        )
+
+                    ProfessionalEarning.objects.get_or_create(
+                        professional=booking.assigned_professional,
+                        booking=booking,
+                        defaults={
+                            'gross_amount': gross_amt,
+                            'platform_commission': commission_amt,
+                            'tax_deduction': 0,
+                            'net_amount': payout_amount,
+                            'status': 'CREDITED' if escrow else 'CASH_SETTLED',
+                        },
                     )
+
+                Invoice.objects.get_or_create(
+                    booking=booking,
+                    defaults={
+                        'invoice_number': f"INV-{booking.booking_reference}",
+                        'user': booking.customer,
+                        'professional': booking.assigned_professional,
+                        'subtotal': booking.base_price,
+                        'discount': booking.discount,
+                        'tax': booking.taxes,
+                        'platform_fee': booking.platform_fee,
+                        'additional_charges': booking.addons_price,
+                        'total': booking.total_amount,
+                        'status': 'ISSUED',
+                    },
+                )
 
                 if booking.assigned_professional:
                     pro = booking.assigned_professional
@@ -403,9 +497,8 @@ class BookingStatusUpdateView(APIView):
 
             # Re-dispatch safely after commit if returned to SEARCHING
             if new_status == 'SEARCHING':
-                from .tasks import dispatch_booking_to_professionals
                 b_id = str(booking.id)
-                transaction.on_commit(lambda: dispatch_booking_to_professionals.delay(b_id))
+                transaction.on_commit(lambda: _safe_dispatch_booking(b_id))
 
         # Broadcast live status update outside transaction
         try:

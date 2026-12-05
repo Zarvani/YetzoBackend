@@ -5,10 +5,25 @@ from rest_framework_simplejwt.tokens import RefreshToken
 User = get_user_model()
 
 class UserSerializer(serializers.ModelSerializer):
+    role = serializers.SerializerMethodField()
+    role_name = serializers.SerializerMethodField()
+    role_id = serializers.UUIDField(source='role.id', read_only=True)
+    avatar_url = serializers.SerializerMethodField()
+
     class Meta:
         model = User
-        fields = ('id', 'phone', 'email', 'first_name', 'last_name', 'role')
-        read_only_fields = ('id', 'role')
+        fields = ('id', 'phone', 'email', 'first_name', 'last_name', 'role', 'role_name', 'role_id', 'avatar_url')
+        read_only_fields = ('id', 'role', 'role_name', 'role_id', 'avatar_url')
+
+    def get_role(self, obj):
+        return obj.role.name if getattr(obj, 'role', None) else 'CUSTOMER'
+
+    def get_role_name(self, obj):
+        return obj.role.name if getattr(obj, 'role', None) else 'CUSTOMER'
+
+    def get_avatar_url(self, obj):
+        profile = getattr(obj, 'profile', None)
+        return getattr(profile, 'avatar_url', None) if profile else None
 
 
 class RegisterSerializer(serializers.ModelSerializer):

@@ -10,7 +10,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.bookings.models import Booking, BookingStatusHistory
-from apps.bookings.tasks import dispatch_booking_to_professionals
+from apps.bookings.views import _safe_dispatch_booking
 from apps.users.permissions import IsFinanceAdmin, has_role, FINANCE_ADMIN_ROLES
 from .models import EscrowLedger, Payment, Refund, Wallet, WalletTransaction
 from .serializers import (
@@ -26,11 +26,14 @@ class InitiatePaymentView(APIView):
 
     def post(self, request):
         booking_id = request.data.get('booking_id')
-        payment_method = request.data.get('payment_method', 'CARD')
+        payment_method = str(request.data.get('payment_method') or 'CARD').strip().upper()
+        if payment_method == 'CASH':
+            payment_method = 'COD'
 
         try:
+            uuid.UUID(str(booking_id))
             booking = Booking.objects.get(id=booking_id, customer=request.user)
-        except (Booking.DoesNotExist, ValueError):
+        except (Booking.DoesNotExist, ValueError, TypeError):
             return Response({"success": False, "error": "Booking not found."}, status=status.HTTP_404_NOT_FOUND)
 
         if booking.status != 'PENDING_PAYMENT':
@@ -38,6 +41,100 @@ class InitiatePaymentView(APIView):
                 {"success": False, "error": f"Booking is in {booking.status} state, cannot initiate payment."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        # Cash on Delivery: confirm booking immediately without opening Razorpay
+        if payment_method == 'COD':
+            with transaction.atomic():
+                locked_booking = Booking.objects.select_for_update().get(id=booking.id)
+                if locked_booking.status != 'PENDING_PAYMENT':
+                    return Response({"success": False, "error": "Booking already confirmed."}, status=status.HTTP_400_BAD_REQUEST)
+                payment = Payment.objects.create(
+                    booking=locked_booking,
+                    user=request.user,
+                    amount=locked_booking.total_amount,
+                    provider_order_id=f"cod_{uuid.uuid4().hex[:14]}",
+                    payment_method='COD',
+                    status='AUTHORIZED',
+                )
+                old_status = locked_booking.status
+                next_status = 'SEARCHING' if locked_booking.is_instant else 'CONFIRMED'
+                locked_booking.status = next_status
+                locked_booking.save(update_fields=['status', 'updated_at'])
+                BookingStatusHistory.objects.create(
+                    booking=locked_booking,
+                    old_status=old_status,
+                    new_status=next_status,
+                    changed_by=request.user,
+                    reason="Booking confirmed with Cash on Delivery",
+                )
+                if locked_booking.is_instant:
+                    b_id = str(locked_booking.id)
+                    transaction.on_commit(lambda: _safe_dispatch_booking(b_id))
+            return Response({
+                "success": True,
+                "data": {
+                    "payment": PaymentSerializer(payment).data,
+                    "cod_confirmed": True,
+                    "booking_status": next_status,
+                },
+            })
+
+        # Wallet Payment: debit user wallet atomically
+        if payment_method == 'WALLET':
+            with transaction.atomic():
+                locked_booking = Booking.objects.select_for_update().get(id=booking.id)
+                if locked_booking.status != 'PENDING_PAYMENT':
+                    return Response({"success": False, "error": "Booking already confirmed."}, status=status.HTTP_400_BAD_REQUEST)
+                wallet, _ = Wallet.objects.select_for_update().get_or_create(user=request.user)
+                if wallet.balance < locked_booking.total_amount:
+                    return Response(
+                        {"success": False, "error": "Insufficient wallet balance for this booking."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                wallet.balance -= locked_booking.total_amount
+                wallet.save(update_fields=['balance', 'updated_at'])
+                payment = Payment.objects.create(
+                    booking=locked_booking,
+                    user=request.user,
+                    amount=locked_booking.total_amount,
+                    provider_order_id=f"wal_{uuid.uuid4().hex[:14]}",
+                    provider_transaction_id=f"wtx_{uuid.uuid4().hex[:12]}",
+                    payment_method='WALLET',
+                    status='CAPTURED',
+                )
+                WalletTransaction.objects.create(
+                    wallet=wallet,
+                    transaction_type='DEBIT',
+                    amount=locked_booking.total_amount,
+                    reference_id=str(locked_booking.id),
+                    description=f"Wallet payment for {locked_booking.booking_reference}",
+                )
+                EscrowLedger.objects.get_or_create(
+                    booking=locked_booking,
+                    defaults={'payment': payment, 'amount_held': payment.amount, 'status': 'HELD'},
+                )
+                old_status = locked_booking.status
+                next_status = 'SEARCHING' if locked_booking.is_instant else 'CONFIRMED'
+                locked_booking.status = next_status
+                locked_booking.save(update_fields=['status', 'updated_at'])
+                BookingStatusHistory.objects.create(
+                    booking=locked_booking,
+                    old_status=old_status,
+                    new_status=next_status,
+                    changed_by=request.user,
+                    reason="Paid via Yetzo Wallet",
+                )
+                if locked_booking.is_instant:
+                    b_id = str(locked_booking.id)
+                    transaction.on_commit(lambda: _safe_dispatch_booking(b_id))
+            return Response({
+                "success": True,
+                "data": {
+                    "payment": PaymentSerializer(payment).data,
+                    "wallet_paid": True,
+                    "booking_status": next_status,
+                },
+            })
 
         razorpay_key_id = os.environ.get('RAZORPAY_KEY_ID')
         razorpay_key_secret = os.environ.get('RAZORPAY_KEY_SECRET')
@@ -178,14 +275,102 @@ class PaymentWebhookView(APIView):
                     reason="Payment captured via Razorpay webhook",
                 )
 
-                b_id = str(booking.id)
-                transaction.on_commit(lambda: dispatch_booking_to_professionals.delay(b_id))
+                if booking.is_instant:
+                    b_id = str(booking.id)
+                    transaction.on_commit(lambda: _safe_dispatch_booking(b_id))
             else:
                 payment.status = 'FAILED'
                 payment.provider_transaction_id = provider_transaction_id
                 payment.save(update_fields=['status', 'provider_transaction_id', 'updated_at'])
 
         return Response({"success": True})
+
+
+class VerifyPaymentView(APIView):
+    """Client callback verification endpoint verifying Razorpay HMAC signature and transitioning booking status."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        booking_id = request.data.get('booking_id')
+        provider_order_id = request.data.get('razorpay_order_id') or request.data.get('provider_order_id')
+        provider_payment_id = request.data.get('razorpay_payment_id') or request.data.get('provider_transaction_id')
+        signature = request.data.get('razorpay_signature')
+
+        if not booking_id or not provider_order_id:
+            return Response(
+                {"success": False, "error": "booking_id and razorpay_order_id are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            uuid.UUID(str(booking_id))
+        except (ValueError, TypeError):
+            return Response({"success": False, "error": "Invalid booking_id."}, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            payment = (
+                Payment.objects.select_for_update()
+                .select_related('booking')
+                .filter(booking_id=booking_id, user=request.user, provider_order_id=provider_order_id)
+                .first()
+            )
+            if not payment:
+                return Response({"success": False, "error": "Payment record not found."}, status=status.HTTP_404_NOT_FOUND)
+
+            if payment.status == 'CAPTURED':
+                return Response({
+                    "success": True,
+                    "data": {"payment": PaymentSerializer(payment).data, "booking_status": payment.booking.status},
+                })
+
+            razorpay_key_id = os.environ.get('RAZORPAY_KEY_ID')
+            razorpay_key_secret = os.environ.get('RAZORPAY_KEY_SECRET')
+            if not (settings.DEBUG and str(provider_order_id).startswith('order_sim_')):
+                if not (razorpay_key_id and razorpay_key_secret and provider_payment_id and signature):
+                    return Response(
+                        {"success": False, "error": "Missing Razorpay payment signature or gateway keys."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                client = razorpay.Client(auth=(razorpay_key_id, razorpay_key_secret))
+                try:
+                    client.utility.verify_payment_signature({
+                        'razorpay_order_id': provider_order_id,
+                        'razorpay_payment_id': provider_payment_id,
+                        'razorpay_signature': signature,
+                    })
+                except Exception:
+                    return Response({"success": False, "error": "Invalid Razorpay signature."}, status=status.HTTP_400_BAD_REQUEST)
+
+            payment.status = 'CAPTURED'
+            payment.provider_transaction_id = provider_payment_id or f"pay_sim_{uuid.uuid4().hex[:12]}"
+            payment.save(update_fields=['status', 'provider_transaction_id', 'updated_at'])
+
+            booking = Booking.objects.select_for_update().get(id=payment.booking_id)
+            if booking.status == 'PENDING_PAYMENT':
+                old_status = booking.status
+                next_status = 'SEARCHING' if booking.is_instant else 'CONFIRMED'
+                booking.status = next_status
+                booking.save(update_fields=['status', 'updated_at'])
+                BookingStatusHistory.objects.create(
+                    booking=booking,
+                    old_status=old_status,
+                    new_status=next_status,
+                    changed_by=request.user,
+                    reason="Payment verified by client callback",
+                )
+                if booking.is_instant:
+                    b_id = str(booking.id)
+                    transaction.on_commit(lambda: _safe_dispatch_booking(b_id))
+
+            EscrowLedger.objects.get_or_create(
+                booking=booking,
+                defaults={'payment': payment, 'amount_held': payment.amount, 'status': 'HELD'},
+            )
+
+        return Response({
+            "success": True,
+            "data": {"payment": PaymentSerializer(payment).data, "booking_status": booking.status},
+        })
 
 
 class WalletView(APIView):

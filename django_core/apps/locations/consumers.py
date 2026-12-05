@@ -61,8 +61,13 @@ class _AuthenticatedBookingConsumer(AsyncWebsocketConsumer):
 
     @database_sync_to_async
     def _authorize_booking_access(self, user, booking_id):
+        import uuid
         if has_role(user, DISPATCH_ADMIN_ROLES):
             return 'ADMIN'
+        try:
+            uuid.UUID(str(booking_id))
+        except (ValueError, TypeError):
+            return None
         booking = Booking.objects.select_related('assigned_professional').filter(id=booking_id).first()
         if not booking:
             return None

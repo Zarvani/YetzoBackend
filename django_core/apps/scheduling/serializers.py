@@ -10,6 +10,7 @@ class RecurringBookingSerializer(serializers.ModelSerializer):
     class Meta:
         model = RecurringBooking
         fields = '__all__'
+        read_only_fields = ('user', 'status', 'next_booking_at')
 
 class RecurringBookingInstanceSerializer(serializers.ModelSerializer):
     class Meta:

@@ -18,6 +18,16 @@ from .serializers import (
 )
 
 
+class InvoiceListView(generics.ListAPIView):
+    permission_classes = [IsAuthenticated]
+    serializer_class = InvoiceSerializer
+
+    def get_queryset(self):
+        if has_role(self.request.user, DISPATCH_ADMIN_ROLES + FINANCE_ADMIN_ROLES):
+            return Invoice.objects.select_related('booking').all().order_by('-invoice_date')
+        return Invoice.objects.select_related('booking').filter(user=self.request.user).order_by('-invoice_date')
+
+
 class InvoiceDetailView(generics.RetrieveAPIView):
     permission_classes = [IsAuthenticated]
     serializer_class = InvoiceSerializer
@@ -29,16 +39,41 @@ class InvoiceDetailView(generics.RetrieveAPIView):
         return Invoice.objects.filter(user=self.request.user)
 
 
+class InvoiceByBookingView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, booking_id):
+        qs = Invoice.objects.filter(booking_id=booking_id)
+        if not has_role(request.user, DISPATCH_ADMIN_ROLES + FINANCE_ADMIN_ROLES):
+            qs = qs.filter(user=request.user)
+        inv = qs.first()
+        if not inv:
+            return Response({"success": False, "error": "Invoice not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response({"success": True, "data": InvoiceSerializer(inv).data})
+
+
 class ProfessionalEarningsListView(generics.ListAPIView):
     permission_classes = [IsAuthenticated]
     serializer_class = ProfessionalEarningSerializer
 
     def get_queryset(self):
-        if has_role(self.request.user, ('PROFESSIONAL', 'PARTNER')):
-            return ProfessionalEarning.objects.filter(professional__user=self.request.user).order_by('-created_at')
         if has_role(self.request.user, FINANCE_ADMIN_ROLES):
             return ProfessionalEarning.objects.all().order_by('-created_at')
+        if has_role(self.request.user, ('PROFESSIONAL', 'PARTNER')):
+            return ProfessionalEarning.objects.filter(professional__user=self.request.user).order_by('-created_at')
         return ProfessionalEarning.objects.none()
+
+
+class ProfessionalPayoutListView(generics.ListAPIView):
+    permission_classes = [IsAuthenticated]
+    serializer_class = ProfessionalPayoutSerializer
+
+    def get_queryset(self):
+        if has_role(self.request.user, FINANCE_ADMIN_ROLES):
+            return ProfessionalPayout.objects.all().order_by('-requested_at')
+        if has_role(self.request.user, ('PROFESSIONAL', 'PARTNER')):
+            return ProfessionalPayout.objects.filter(professional__user=self.request.user).order_by('-requested_at')
+        return ProfessionalPayout.objects.none()
 
 
 class ProfessionalPayoutRequestView(APIView):
@@ -62,39 +97,43 @@ class ProfessionalPayoutRequestView(APIView):
         if not profile:
             return Response({"error": "Professional profile not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        upi_id = str(request.data.get('upi_id') or '').strip()
+        bank_account = str(request.data.get('bank_account') or request.data.get('account_number') or '').strip()
+        linked_account_id = getattr(profile, 'razorpay_account_id', None)
+
+        if not (linked_account_id or upi_id or bank_account):
+            return Response(
+                {"error": "Please provide a valid UPI ID or bank account for withdrawal."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         with transaction.atomic():
             wallet, _ = Wallet.objects.select_for_update().get_or_create(professional=profile)
             if amount_int > wallet.balance:
                 return Response({"error": "Insufficient balance for payout."}, status=status.HTTP_400_BAD_REQUEST)
 
-            linked_account_id = getattr(profile, 'razorpay_account_id', None)
-            if not linked_account_id:
-                return Response(
-                    {"error": "Professional has no linked bank account or Razorpay Account ID configured."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
             razorpay_key_id = os.environ.get('RAZORPAY_KEY_ID')
             razorpay_key_secret = os.environ.get('RAZORPAY_KEY_SECRET')
-            if not (razorpay_key_id and razorpay_key_secret):
-                return Response(
-                    {"error": "Razorpay payout credentials not configured."},
-                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
-                )
+            transfer = None
+            payout_ref = f"UPI:{upi_id}" if upi_id else f"BANK:{bank_account[-4:]}"
+            payout_status = 'REQUESTED'
 
-            try:
-                client = razorpay.Client(auth=(razorpay_key_id, razorpay_key_secret))
-                transfer = client.transfer.create({
-                    "account": linked_account_id,
-                    "amount": amount_int * 100,
-                    "currency": "INR",
-                    "notes": {"pro_id": str(profile.id)},
-                })
-            except Exception as e:
-                return Response(
-                    {"error": f"Razorpay Route Transfer Failed: {str(e)}"},
-                    status=status.HTTP_502_BAD_GATEWAY,
-                )
+            if linked_account_id and razorpay_key_id and razorpay_key_secret:
+                try:
+                    client = razorpay.Client(auth=(razorpay_key_id, razorpay_key_secret))
+                    transfer = client.transfer.create({
+                        "account": linked_account_id,
+                        "amount": amount_int * 100,
+                        "currency": "INR",
+                        "notes": {"pro_id": str(profile.id)},
+                    })
+                    payout_ref = transfer['id']
+                    payout_status = 'PROCESSED'
+                except Exception as e:
+                    return Response(
+                        {"error": f"Razorpay Route Transfer Failed: {str(e)}"},
+                        status=status.HTTP_502_BAD_GATEWAY,
+                    )
 
             wallet.balance -= amount_int
             wallet.save(update_fields=['balance', 'updated_at'])
@@ -102,14 +141,14 @@ class ProfessionalPayoutRequestView(APIView):
                 wallet=wallet,
                 transaction_type='DEBIT',
                 amount=amount_int,
-                reference_id=transfer['id'],
-                description=f"Partner Payout Transfer {transfer['id']}",
+                reference_id=payout_ref,
+                description=f"Partner Payout Request ({payout_ref})",
             )
             payout = ProfessionalPayout.objects.create(
                 professional=profile,
                 amount=amount_int,
-                status='PROCESSED',
-                payout_reference=transfer['id'],
+                status=payout_status,
+                payout_reference=payout_ref,
             )
             return Response(
                 {"success": True, "data": ProfessionalPayoutSerializer(payout).data, "transfer": transfer},

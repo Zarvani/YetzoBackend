@@ -1,6 +1,7 @@
 import calendar
 import datetime
 import logging
+import secrets
 import uuid
 from celery import shared_task
 from django.db import transaction
@@ -50,15 +51,16 @@ def generate_due_recurring_bookings():
                 locked.save(update_fields=['status'])
                 continue
 
-            address = (
-                Address.objects.filter(user=locked.user, is_default=True).first()
-                or Address.objects.filter(user=locked.user).first()
-            )
+            address = Address.objects.filter(user=locked.user).order_by('-created_at').first()
             if not address:
                 logger.warning(f"Skipping RecurringBooking {locked.id}: customer has no saved address.")
                 continue
 
-            totals = calculate_order_totals(base_subtotal=locked.service.starting_price)
+            totals = calculate_order_totals(
+                user=locked.user,
+                items_subtotal=locked.service.starting_price,
+                item_count=1,
+            )
             booking_ref = f"YZR-{uuid.uuid4().hex[:8].upper()}"
             booking = Booking.objects.create(
                 booking_reference=booking_ref,
@@ -68,14 +70,15 @@ def generate_due_recurring_bookings():
                 is_instant=False,
                 scheduled_date=locked.next_booking_at.date(),
                 scheduled_time=locked.time,
-                estimated_duration_minutes=locked.duration_minutes,
+                start_otp=f"{1000 + secrets.randbelow(9000)}",
+                end_otp=f"{1000 + secrets.randbelow(9000)}",
                 status='PENDING_PAYMENT',
-                base_price=totals['base_subtotal'],
-                discount_amount=totals['total_discount'],
-                tax_amount=totals['tax_amount'],
+                base_price=totals['subtotal'],
+                discount=totals['discount'],
+                taxes=totals['taxes'],
                 platform_fee=totals['platform_fee'],
                 total_amount=totals['total_amount'],
-                metadata={'recurring_booking_id': str(locked.id)},
+                metadata={'recurring_booking_id': str(locked.id), 'duration_minutes': locked.duration_minutes},
             )
             RecurringBookingInstance.objects.create(
                 recurring_booking=locked,
